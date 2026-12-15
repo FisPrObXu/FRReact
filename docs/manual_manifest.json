@@ -1,0 +1,229 @@
+{
+  "title": "FRReact 软件操作手册",
+  "topics": [
+    {
+      "id": "start",
+      "group": "1 开始使用",
+      "title": "开始使用与界面总览",
+      "file": "FRREACT_USER_MANUAL_CN.md",
+      "section": "开始使用与界面总览"
+    },
+    {
+      "id": "unified-flow",
+      "group": "1 开始使用",
+      "title": "统一流程与状态口径",
+      "file": "FRREACT_USER_MANUAL_CN.md",
+      "section": "统一流程与状态口径"
+    },
+    {
+      "id": "a-end",
+      "group": "2 A 端数据导入",
+      "title": "A 端结构包导入与校验",
+      "file": "FRREACT_USER_MANUAL_CN.md",
+      "section": "A 端结构包导入与校验"
+    },
+    {
+      "id": "structure",
+      "group": "3 岩石结构与原岩重建",
+      "title": "结构、材料类别与条件性原岩重建",
+      "file": "FRREACT_USER_MANUAL_CN.md",
+      "section": "结构、材料类别与条件性原岩重建"
+    },
+    {
+      "id": "minerals",
+      "group": "4 矿物及有限库存",
+      "title": "矿物轴、有限库存与反应权限",
+      "file": "FRREACT_USER_MANUAL_CN.md",
+      "section": "矿物轴、有限库存与反应权限"
+    },
+    {
+      "id": "hydraulics",
+      "group": "5 孔隙、孔喉与水力模型",
+      "title": "孔隙率、孔喉回填与水力反馈",
+      "file": "FRREACT_USER_MANUAL_CN.md",
+      "section": "孔隙率、孔喉回填与水力反馈"
+    },
+    {
+      "id": "chemistry",
+      "group": "6 流体与地球化学",
+      "title": "流体端元、配液与 Thermoddem 数据库",
+      "file": "FRREACT_USER_MANUAL_CN.md",
+      "section": "流体端元、配液与 Thermoddem 数据库"
+    },
+    {
+      "id": "experiment",
+      "group": "7 实验设计",
+      "title": "阶段、边界、流量与预检",
+      "file": "FRREACT_USER_MANUAL_CN.md",
+      "section": "阶段、边界、流量与预检"
+    },
+    {
+      "id": "prepared-design",
+      "group": "7 实验设计",
+      "title": "合成结构核对",
+      "file": "FRREACT_USER_MANUAL_CN.md",
+      "section": "合成结构核对"
+    },
+    {
+      "id": "geological-model",
+      "group": "7 实验设计",
+      "title": "在模型编辑器核对地史参数",
+      "file": "FRREACT_USER_MANUAL_CN.md",
+      "section": "在模型编辑器核对地史参数"
+    },
+    {
+      "id": "registered-design",
+      "group": "7 实验设计",
+      "title": "查看已经执行的地史方案",
+      "file": "FRREACT_USER_MANUAL_CN.md",
+      "section": "查看已经执行的地史方案"
+    },
+    {
+      "id": "time",
+      "group": "8 时间步及耦合方法",
+      "title": "自适应步长、SNIA 与精度验证",
+      "file": "FRREACT_USER_MANUAL_CN.md",
+      "section": "自适应步长、SNIA 与精度验证"
+    },
+    {
+      "id": "compute",
+      "group": "9 计算提交与任务管理",
+      "title": "原生窗口：提交、暂停、恢复与状态",
+      "file": "FRREACT_USER_MANUAL_CN.md",
+      "section": "原生窗口：提交、暂停、恢复与状态"
+    },
+    {
+      "id": "results",
+      "group": "10 三维结果浏览",
+      "title": "结果浏览器、三维场与坐标口径",
+      "file": "FRREACT_USER_MANUAL_CN.md",
+      "section": "结果浏览器、三维场与坐标口径"
+    },
+    {
+      "id": "scale",
+      "group": "10 三维结果浏览",
+      "title": "色标与窄范围数据",
+      "file": "FRREACT_USER_MANUAL_CN.md",
+      "section": "色标与窄范围数据"
+    },
+    {
+      "id": "removal",
+      "group": "10 三维结果浏览",
+      "title": "删除与恢复工作台记录",
+      "file": "FRREACT_USER_MANUAL_CN.md",
+      "section": "删除与恢复工作台记录"
+    },
+    {
+      "id": "accepted-fields",
+      "title": "项目归属、数据库和接受场",
+      "group": "10 三维结果浏览",
+      "file": "FRREACT_USER_MANUAL_CN.md",
+      "section": "项目归属、数据库和接受场"
+    },
+    {
+      "id": "analysis",
+      "group": "11 科研数据分析",
+      "title": "Analysis Studio 通用分析",
+      "file": "FRREACT_USER_MANUAL_CN.md",
+      "section": "Analysis Studio 通用分析"
+    },
+    {
+      "id": "compare",
+      "group": "12 多方案及多样品比较",
+      "title": "多阶段历史与多项目对照",
+      "file": "FRREACT_USER_MANUAL_CN.md",
+      "section": "多阶段历史与多项目对照"
+    },
+    {
+      "id": "export",
+      "group": "13 科研成果导出",
+      "title": "PNG/PDF/CSV/JSON/VTI 与项目包",
+      "file": "FRREACT_USER_MANUAL_CN.md",
+      "section": "PNG/PDF/CSV/JSON/VTI 与项目包"
+    },
+    {
+      "id": "model_windows",
+      "title": "模型窗口、跨项目复制与模板复用",
+      "file": "FRREACT_USER_MANUAL_CN.md",
+      "summary": "多窗口模型编辑、跨项目参数复制、类别映射、模板与删除安全",
+      "section": "模型窗口、跨项目复制与模板复用"
+    },
+    {
+      "id": "backup",
+      "group": "14 项目备份与恢复",
+      "title": "项目包、SQLite 备份与回滚",
+      "file": "FRREACT_USER_MANUAL_CN.md",
+      "section": "项目包、SQLite 备份与回滚"
+    },
+    {
+      "id": "faq",
+      "group": "15 常见问题",
+      "title": "常见故障与诊断",
+      "file": "FRREACT_USER_MANUAL_CN.md",
+      "section": "常见故障与诊断"
+    },
+    {
+      "id": "method",
+      "group": "16 科研方法、参数及局限",
+      "title": "数值方法、参数来源与限制",
+      "file": "FRREACT_USER_MANUAL_CN.md",
+      "section": "数值方法、参数来源与限制"
+    },
+    {
+      "id": "synthetic-qt",
+      "group": "附录 A 实样",
+      "title": "Qt 合成项目操作",
+      "file": "FRREACT_USER_MANUAL_CN.md",
+      "section": "Qt 合成项目操作"
+    },
+    {
+      "id": "technical",
+      "group": "附录 B 技术参考",
+      "title": "桌面架构与迁移矩阵",
+      "file": "FRREACT_USER_MANUAL_CN.md",
+      "section": "桌面架构与迁移矩阵"
+    },
+    {
+      "id": "all-phase-scope",
+      "group": "11 全矿相研究口径",
+      "title": "相权限、受限平衡、阶段结果与图件坐标",
+      "file": "FRREACT_USER_MANUAL_CN.md",
+      "section": "相权限、受限平衡、阶段结果与图件坐标"
+    },
+    {
+      "id": "element-retry",
+      "group": "11 全矿相研究口径",
+      "title": "元素预算重试与拒步的区别",
+      "file": "FRREACT_USER_MANUAL_CN.md",
+      "section": "元素预算重试与拒步的区别"
+    },
+    {
+      "id": "synthetic-quickstart",
+      "group": "12 随包教程",
+      "title": "运行小算例、保存恢复及 Qt 查看",
+      "file": "FRREACT_USER_MANUAL_CN.md",
+      "section": "运行小算例、保存恢复及 Qt 查看"
+    },
+    {
+      "id": "coupled-recovery",
+      "group": "13 计算与地史分析",
+      "title": "PETSc–PhreeqcRM 耦合计算与恢复",
+      "file": "FRREACT_USER_MANUAL_CN.md",
+      "section": "PETSc–PhreeqcRM 耦合计算与恢复"
+    },
+    {
+      "id": "assigned-and-equilibrated",
+      "group": "13 计算与地史分析",
+      "title": "区分赋值库存与平衡初态",
+      "file": "FRREACT_USER_MANUAL_CN.md",
+      "section": "区分赋值库存与平衡初态"
+    },
+    {
+      "id": "accepted-result-fields",
+      "group": "13 计算与地史分析",
+      "title": "项目、数据库与接受场",
+      "file": "FRREACT_USER_MANUAL_CN.md",
+      "section": "项目、数据库与接受场"
+    }
+  ]
+}

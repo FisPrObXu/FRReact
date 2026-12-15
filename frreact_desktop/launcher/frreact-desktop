@@ -1,0 +1,253 @@
+#!/usr/bin/env bash
+# FRReact Desktop one-command launcher.
+#
+#   bin/frreact desktop            # one-click local browser view
+#   ./scripts/frreact-desktop --native   # foreground Qt on an existing display
+#   ./scripts/frreact-desktop --stop     # stop app + local viewer
+#   ./scripts/frreact-desktop --status   # show URL/PIDs
+#
+# Uses the already-validated research Python (VTK/NumPy/Matplotlib/PyVista) and
+# the private .pydeps (PySide6).  When WSLg is unavailable it starts the local
+# Xvfb display and a 127.0.0.1-only MJPEG/XTEST viewer; no external packages are
+# installed and no scientific/production data is modified.
+set -euo pipefail
+
+LAUNCHER="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HERE="$(cd "$LAUNCHER/../.." && pwd)"
+RUN_DIR="$HERE/var/run"
+LOG_DIR="$HERE/var/log"
+mkdir -p "$RUN_DIR" "$LOG_DIR"
+source "$LAUNCHER/desktop_env.sh"
+
+APP_PID="$RUN_DIR/desktop.pid"
+VIEWER_PID="$RUN_DIR/viewer.pid"
+VIEWER_PORT="$RUN_DIR/viewer.port"
+VIEWER_TOKEN="$RUN_DIR/viewer.token"
+VIEWER_URL="$RUN_DIR/viewer.url"
+
+native_display() {
+  if [[ -n "${DISPLAY:-}" && -S "/tmp/.X11-unix/X${DISPLAY#*:}" ]]; then
+    # The local Xvfb :99 is never a user-visible display: use the browser viewer.
+    [[ "${DISPLAY}" == ":99" || "${DISPLAY}" == ":99.0" ]] && return 1
+    return 0
+  fi
+  if [[ -n "${WAYLAND_DISPLAY:-}" || -d /mnt/wslg ]]; then
+    return 0
+  fi
+  return 1
+}
+
+ensure_local_display() {
+  if [[ -S /tmp/.X11-unix/X99 ]]; then
+    export DISPLAY=:99
+    return 0
+  fi
+  "$LAUNCHER/start_local_display.sh" >/tmp/frreact_display_start.log 2>&1 || {
+    echo "本地 Xvfb 启动失败，见 /tmp/frreact_display_start.log" >&2
+    return 1
+  }
+  export DISPLAY=:99
+}
+
+pid_alive() {
+  [[ -f "$1" ]] && kill -0 "$(cat "$1")" 2>/dev/null
+}
+
+viewer_health() {
+  local port token
+  port="$(cat "$VIEWER_PORT" 2>/dev/null || true)"
+  token="$(cat "$VIEWER_TOKEN" 2>/dev/null || true)"
+  [[ -n "$port" && -n "$token" ]] || return 1
+  curl -fsS --max-time 2 "http://127.0.0.1:${port}/health" >/dev/null 2>&1
+}
+
+window_ready() {
+  "$PYTHON" - <<'PY' >/dev/null 2>&1
+import os, subprocess, sys
+try:
+    out = subprocess.check_output(["xwininfo", "-root", "-tree"], text=True, timeout=5,
+                                  env={**os.environ, "DISPLAY": os.environ.get("DISPLAY", ":99")})
+except Exception:
+    raise SystemExit(1)
+for line in out.splitlines():
+    if "FRReact" in line and "x" in line:
+        try:
+            size = [part for part in line.split() if "x" in part and "+" in part][0]
+            w, h = size.split("+")[0].split("x")
+            if int(w) >= 200 and int(h) >= 120:
+                raise SystemExit(0)
+        except Exception:
+            continue
+raise SystemExit(1)
+PY
+}
+
+start_viewer() {
+  local port token
+  if pid_alive "$VIEWER_PID" && viewer_health; then
+    echo "复用本地显示查看器：$(cat "$VIEWER_URL" 2>/dev/null || true)"
+    return 0
+  fi
+  port="$("$PYTHON" - <<'PY'
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PY
+)"
+  token="$("$PYTHON" -c 'import secrets; print(secrets.token_urlsafe(18))')"
+  printf '%s\n' "$port" > "$VIEWER_PORT"
+  printf '%s\n' "$token" > "$VIEWER_TOKEN"
+  printf 'http://127.0.0.1:%s/?token=%s\n' "$port" "$token" > "$VIEWER_URL"
+  nohup "$PYTHON" "$LAUNCHER/x11_web_viewer.py" \
+    --display "${DISPLAY:-:99}" --host 127.0.0.1 --port "$port" \
+    --token "$token" --title "FRReact" \
+    >>"$LOG_DIR/x11_web_viewer.log" 2>&1 &
+  echo $! > "$VIEWER_PID"
+  for _ in $(seq 1 40); do
+    viewer_health && return 0
+    sleep 0.25
+  done
+  echo "本地显示查看器启动失败，见 $LOG_DIR/x11_web_viewer.log" >&2
+  return 1
+}
+
+start_app() {
+  if pid_alive "$APP_PID"; then
+    echo "复用已运行的桌面进程：PID $(cat "$APP_PID")"
+    return 0
+  fi
+  : > "$LOG_DIR/desktop-remote.log"
+  nohup env FRREACT_REMOTE_VIEW=1 \
+    "$PYTHON" -m frreact_desktop \
+    >>"$LOG_DIR/desktop-remote.log" 2>&1 &
+  echo $! > "$APP_PID"
+  for _ in $(seq 1 180); do
+    if window_ready; then
+      return 0
+    fi
+    if ! pid_alive "$APP_PID"; then
+      echo "桌面进程启动失败，最近日志：" >&2
+      tail -20 "$LOG_DIR/desktop-remote.log" >&2 || true
+      return 1
+    fi
+    sleep 0.5
+  done
+  echo "桌面窗口在 90 秒内未出现，最近日志：" >&2
+  tail -20 "$LOG_DIR/desktop-remote.log" >&2 || true
+  return 1
+}
+
+print_url() {
+  local url
+  url="$(cat "$VIEWER_URL" 2>/dev/null || true)"
+  if [[ -z "$url" ]]; then
+    echo "查看器尚未启动。" >&2
+    return 1
+  fi
+  cat <<EOF
+============================================================
+FRReact Desktop 已启动（本地临时显示）
+在 Windows 浏览器打开：
+  $url
+
+窗口操作：点击画面后即可用鼠标/键盘；页面顶部可“聚焦窗口”。
+停止：  bin/frreact desktop --stop
+状态：  bin/frreact desktop --status
+日志：  $LOG_DIR/x11_web_viewer.log
+        $LOG_DIR/desktop-remote.log
+============================================================
+EOF
+}
+
+stop_all() {
+  local stopped=0
+  for file in "$APP_PID" "$VIEWER_PID"; do
+    if pid_alive "$file"; then
+      local pid
+      pid="$(cat "$file")"
+      kill "$pid" 2>/dev/null || true
+      for _ in $(seq 1 20); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+      done
+      kill -9 "$pid" 2>/dev/null || true
+      stopped=1
+    fi
+    rm -f "$file"
+  done
+  rm -f "$VIEWER_URL"
+  if [[ "$stopped" == 1 ]]; then
+    echo "已停止桌面进程与本地查看器。Xvfb :99 保持运行（供下次一键启动复用）。"
+  else
+    echo "没有运行中的桌面进程/查看器。"
+  fi
+}
+
+status_all() {
+  echo "桌面 Python：$FRREACT_PYTHON"
+  echo "项目存储：$FRREACT_LOCAL_STORES"
+  if native_display && DISPLAY="${DISPLAY:-:0}" xwininfo -root -tree 2>/dev/null | grep -q 'FRReact Desktop'; then
+    echo "WSLg/X11 原生窗口：运行中（DISPLAY=${DISPLAY:-:0}）"
+  fi
+  if pid_alive "$APP_PID"; then
+    echo "桌面进程：运行中 PID $(cat "$APP_PID")"
+  else
+    echo "桌面进程：未运行"
+  fi
+  if pid_alive "$VIEWER_PID" && viewer_health; then
+    echo "本地查看器：运行中 PID $(cat "$VIEWER_PID")"
+    print_url
+  else
+    echo "本地查看器：未运行"
+  fi
+}
+
+# ---------------------------------------------------------------- argument handling
+MODE="auto"
+PORT_ARG=""
+case "${1:-}" in
+  --stop) stop_all; exit 0 ;;
+  --status) status_all; exit 0 ;;
+  --help|-h)
+    cat <<EOF
+用法：
+  $0                  一键启动（WSLg 不可用时使用本地浏览器显示）
+  $0 --native         在当前/本地 X 显示上前台运行 Qt
+  $0 --stop           停止桌面进程与本地查看器
+  $0 --status         查看 URL 与进程状态
+  $0 --help
+
+其余参数原样传给 frreact_desktop（如 --version、--screenshot、--tour、--no-auto-scan）。
+EOF
+    exit 0 ;;
+  --remote) MODE="remote"; shift ;;
+  --native) MODE="native"; shift ;;
+  --port) PORT_ARG="${2:-}"; shift 2 || true ;;
+esac
+
+if [[ -n "${1:-}" ]]; then
+  # Scripted/power-user invocation: keep the original foreground semantics.
+  if [[ "$1" == "--version" || "$1" == "--only-scan" ]]; then
+    exec "$PYTHON" -m frreact_desktop "$@"
+  fi
+  native_display || ensure_local_display
+  exec "$PYTHON" -m frreact_desktop "$@"
+fi
+
+if [[ "$MODE" == "native" ]]; then
+  native_display || ensure_local_display
+  exec "$PYTHON" -m frreact_desktop
+fi
+
+if native_display && [[ "$MODE" != "remote" ]]; then
+  # WSLg or an existing real display: use the native window directly.
+  exec "$PYTHON" -m frreact_desktop
+fi
+
+ensure_local_display
+echo "正在启动 FRReact Desktop（首次加载索引可能需要十几秒）…"
+start_viewer
+start_app
+print_url

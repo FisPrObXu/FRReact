@@ -1,0 +1,23 @@
+{
+  "affiliation": "Nanjing University, School of Earth Science and Engineering",
+  "author": "Jingbo Xu",
+  "desktop": "0.3.26",
+  "hydraulic_core": "1.9.1",
+  "license": "MIT",
+  "license_scope": "cleared FRReact code only",
+  "native": {
+    "extension": "_phreeqcrm.cpython-312-x86_64-linux-gnu.so",
+    "files": {
+      "__init__.py": "1ca8010ed54dc0ad0ac02cc9b3556b5851e31080f58ff431e493419e2671c81c",
+      "_phreeqcrm.cpython-312-x86_64-linux-gnu.so": "8c323617816be55bd653769ff332b42a2a128d2744178ac765dbd2828c0ddbdc",
+      "phreeqcrm.py": "b5ce88ac352110f308e77e19a24f26bbe9937719eb94e9d68b008d73b3d49058",
+      "yamlphreeqcrm.py": "67a59f9ba3752e7f07d1107193133ac5f7417f335835ee222a1454493ff84490"
+    },
+    "patch_sha256": "0f602cc4eea6e89fa5505997ef73bc4683d11a3ad23b937560ec8fcc5550b326",
+    "schema": "ctpro-rc3-phreeqcrm-runtime/1",
+    "upstream": "phreeqcrm-0.0.20",
+    "upstream_sha256": "4d165c23c8e1c7223d7d74b82fd1a812431da4ab28ffbd6d4481cd868f9c8623"
+  },
+  "python": "3.12.3",
+  "release": "2.5.33"
+}

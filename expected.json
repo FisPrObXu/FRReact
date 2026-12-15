@@ -1,0 +1,151 @@
+{
+  "exchange": {
+    "duration_s": 2.0,
+    "exchange_m3_s": 1.0000000000000001e-07,
+    "initial_mol_L": [
+      1.3,
+      0.3
+    ],
+    "results": [
+      {
+        "continuous_contrast_error_mol_L": 0.09219342799188074,
+        "mass_residual_mol": -3.5044249820413387e-19,
+        "maximum_discrete_error_mol_L": 4.440892098500626e-16,
+        "substeps": 2
+      },
+      {
+        "continuous_contrast_error_mol_L": 0.026525255614169463,
+        "mass_residual_mol": -3.32435343696214e-20,
+        "maximum_discrete_error_mol_L": 1.1102230246251565e-16,
+        "substeps": 8
+      },
+      {
+        "continuous_contrast_error_mol_L": 0.006899532466224267,
+        "mass_residual_mol": 1.3898789287265394e-18,
+        "maximum_discrete_error_mol_L": 1.3322676295501878e-15,
+        "substeps": 32
+      }
+    ],
+    "volume_m3": [
+      8e-07,
+      2.0000000000000002e-07
+    ]
+  },
+  "face": {
+    "atol": 0.0,
+    "coarse_shape_zyx": [
+      2,
+      2,
+      2
+    ],
+    "drop_Pa": 2.0,
+    "factor": 5,
+    "k_m2": [
+      1e-15,
+      3e-15
+    ],
+    "mu_Pa_s": 0.17144699559377,
+    "native_edge_m": 0.000116,
+    "parallel": {
+      "after": {
+        "K_m2": 1.3575e-15,
+        "class_pore_m3": [
+          1.4984601600000003e-10,
+          1.2174988800000003e-10
+        ],
+        "expected_face_m3_s_Pa": 4.592381437033537e-18,
+        "fill_mol": 1.62333184e-06,
+        "filled_fraction_in_class_7": 0.25,
+        "inlet_m3_s": 1.836952574813415e-17,
+        "max_relative_error": 3.3549999638205944e-16,
+        "measured_face_m3_s_Pa": 4.592381437033539e-18,
+        "outlet_m3_s": 1.836952574813415e-17,
+        "pressures_Pa": [
+          1.5,
+          0.49999999999999994
+        ]
+      },
+      "before": {
+        "K_m2": 2.0399999999999996e-15,
+        "class_pore_m3": [
+          1.4984601600000003e-10,
+          1.6233318400000005e-10
+        ],
+        "expected_face_m3_s_Pa": 6.9012582921166955e-18,
+        "fill_mol": 0.0,
+        "filled_fraction_in_class_7": 0.0,
+        "inlet_m3_s": 2.7605033168466782e-17,
+        "max_relative_error": 3.3488326844753365e-16,
+        "measured_face_m3_s_Pa": 6.901258292116698e-18,
+        "outlet_m3_s": 2.7605033168466782e-17,
+        "pressures_Pa": [
+          1.5,
+          0.5
+        ]
+      },
+      "overfill_rejected": true,
+      "reverse_verified": true,
+      "rollback_unchanged": true
+    },
+    "phi": 0.2,
+    "rtol": 1e-14,
+    "series": {
+      "after": {
+        "K_m2": 1.2558139534883724e-15,
+        "class_pore_m3": [
+          1.560896e-10,
+          1.170672e-10
+        ],
+        "expected_face_m3_s_Pa": 4.2483806175820976e-18,
+        "fill_mol": 1.5608959999999998e-06,
+        "filled_fraction_in_class_7": 0.25,
+        "inlet_m3_s": 1.6993522470328396e-17,
+        "max_relative_error": 3.6266617664466236e-16,
+        "measured_face_m3_s_Pa": 4.248380617582099e-18,
+        "outlet_m3_s": 1.6993522470328396e-17,
+        "pressures_Pa": [
+          1.372093023255814,
+          0.37209302325581406
+        ]
+      },
+      "before": {
+        "K_m2": 1.5000000000000003e-15,
+        "class_pore_m3": [
+          1.560896e-10,
+          1.560896e-10
+        ],
+        "expected_face_m3_s_Pa": 5.074454626556395e-18,
+        "fill_mol": 0.0,
+        "filled_fraction_in_class_7": 0.0,
+        "inlet_m3_s": 2.0297818506225583e-17,
+        "max_relative_error": 0.0,
+        "measured_face_m3_s_Pa": 5.074454626556395e-18,
+        "outlet_m3_s": 2.0297818506225583e-17,
+        "pressures_Pa": [
+          1.25,
+          0.25000000000000006
+        ]
+      },
+      "overfill_rejected": true,
+      "reverse_verified": true,
+      "rollback_unchanged": true
+    }
+  },
+  "numpy": "2.5.4",
+  "python": "3.12.3",
+  "schema": "frreact.synthetic-methods/1",
+  "scipy": "1.18.1",
+  "scope": "Synthetic hydraulic feedback and closed water exchange",
+  "sources": {
+    "examples/quickstart/checks/check_face_conductance.py": "508043edd1aa5617ac4a4a57c5276b321234a17278ef94fa4d9ef8e66839a300",
+    "examples/quickstart/checks/check_two_water_step.py": "f82617b16abfb4ada365ef92d953520764be9a8911bb3044087ca9579b1f5821",
+    "frreact_core/geochemistry/v250/class_hydraulics.py": "2face030be814e3796d9b376bd1cd8b9a32cd8f9401c4fe502a12535cdad2992",
+    "frreact_core/geochemistry/v250/class_material.py": "f7a1ef588199914606f58049b568362c729757603342234674be6ee5f4951d2e",
+    "frreact_core/geochemistry/v250/class_precipitation.py": "8b966295161428588c1d2b23c5966d5da6cbc9418a9de35986a1a9200f19e19a",
+    "frreact_core/geochemistry/v250/directed_faces.py": "a87c64a49ce597996963faeaa440df9793c435b86526915ded6249c3ff02c0ac",
+    "frreact_core/geochemistry/v250/history.py": "6e09093ed38915314a4f7510bb693aa9997c0e5f3b320def17cfaa977876dd69",
+    "frreact_core/geochemistry/v250/implicit_transport.py": "7a93f692c81531507aba3ad0b3c025afcdb63638c51091e9f54d17ea70397d01",
+    "frreact_core/geochemistry/v250/interface_domains.py": "cd335ae0ce1dfc82559ec8237345a102181bf4da57e152faf6be92bdbbd8c25e",
+    "frreact_core/geochemistry/v250/petsc_coupling.py": "27544a1d9916f7013465605c33e679588c5e9eafa74cd4534e9b3c9f757fc3a0"
+  }
+}

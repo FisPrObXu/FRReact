@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# FRReact unified entry point.
+#
+#   frreact desktop [args...]   native Qt desktop application (official UI)
+#   frreact check-input FILE   validate a frozen CT experiment without scheduling
+#   frreact native ACTION FILE run, status, pause or resume a frozen CT experiment
+#   frreact python [...]        research Python with the FRReact environment
+#   frreact test                desktop core tests (unittest)
+#   frreact verify [--output NEW.json]   synthetic method checks (NumPy and SciPy)
+#   frreact --help
+set -euo pipefail
+ROOT="$(cd -- "$(dirname -- "$0")/.." && pwd)"
+
+usage() {
+  sed -n '2,10p' "$ROOT/bin/frreact" | sed 's/^# \{0,1\}//'
+}
+
+case "${1:-desktop}" in
+  desktop|qt)
+    shift || true
+    exec "$ROOT/frreact_desktop/launcher/frreact-desktop" "$@"
+    ;;
+  web|workbench)
+    echo "网页工作台已退役：FRReact 唯一正式界面是 Qt 桌面应用。" >&2
+    echo "请运行：  bin/frreact desktop" >&2
+    exit 3
+    ;;
+  native)
+    shift
+    exec env PYTHONPATH="$ROOT:$ROOT/.pydeps:$ROOT/frreact_core" \
+      "$ROOT/var/runtime/analysis/venv/bin/python" -B -m frreact_desktop.tools.ct_execution "$@"
+    ;;
+  check-input)
+    shift
+    exec env PYTHONPATH="$ROOT:$ROOT/.pydeps:$ROOT/frreact_core" \
+      "$ROOT/var/runtime/analysis/venv/bin/python" -B -m frreact_desktop.tools.ct_experiment "$@"
+    ;;
+  python|py)
+    shift || true
+    exec "$ROOT/var/runtime/analysis/venv/bin/python" -B "$@"
+    ;;
+  verify)
+    shift
+    python_exe="${FRREACT_PYTHON:-$ROOT/var/runtime/analysis/venv/bin/python}"
+    if [[ ! -x "$python_exe" && -z "${FRREACT_PYTHON:-}" ]]; then
+      python_exe=python3
+    fi
+    methods="$ROOT"
+    if [[ -f "$ROOT/verification/METHODS.json" ]]; then
+      methods="$ROOT/verification"
+    fi
+    exec "$python_exe" -I -B "$methods/examples/quickstart/check_methods.py" "$@"
+    ;;
+  test)
+    shift || true
+    cd "$ROOT"
+    exec env PYTHONPATH="$ROOT:$ROOT/.pydeps:$ROOT/frreact_core" \
+      QT_QPA_PLATFORM=offscreen "$ROOT/var/runtime/analysis/venv/bin/python" \
+      -m frreact_desktop.tools.run_desktop_tests "$@"
+    ;;
+  -h|--help|help)
+    usage
+    ;;
+  *)
+    echo "frreact: unknown command '$1' (try: frreact --help)" >&2
+    exit 2
+    ;;
+esac
