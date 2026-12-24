@@ -61,7 +61,7 @@ class Canvas(QWidget):
         self._last = QPointF()
         self._pressed = False
         self._moved = 0.0
-        self.setMinimumSize(480, 320)
+        self.setMinimumSize(220, 140)
         self.setMouseTracking(True)
         self.setStyleSheet("background:#111827;")
 
@@ -80,7 +80,8 @@ class Canvas(QWidget):
             painter.drawImage(x, y, scaled)
         else:
             painter.setPen(QColor.fromRgbF(*self.page._annotation_color()))
-            painter.drawText(self.rect(), Qt.AlignCenter, "加载空间场后显示三维渲染")
+            from .language import tr
+            painter.drawText(self.rect(), Qt.AlignCenter, tr("加载空间场后显示三维渲染"))
 
     # -- interactions
     def mousePressEvent(self, event) -> None:  # noqa: N802
@@ -109,9 +110,10 @@ class View3DPage(QWidget):
     #: emitted when the user changes the camera (for optional multi-view sync)
     cameraMoved = Signal()
 
-    def __init__(self, context, parent: QWidget | None = None):
+    def __init__(self, context, parent: QWidget | None = None, *, comparison=False):
         super().__init__(parent)
         self.context = context
+        self.comparison = comparison
         self._reader: FieldReader | None = None
         self._array: np.ndarray | None = None
         self._image = None
@@ -131,7 +133,8 @@ class View3DPage(QWidget):
         self._background = BACKGROUNDS["深蓝灰"]
         self._scalar_bar = None
         self._build()
-        context.fieldActivated.connect(self._on_field_activated)
+        if not comparison:
+            context.fieldActivated.connect(self._on_field_activated)
 
     # -------------------------------------------------------------------- UI
     def _build(self) -> None:
@@ -163,8 +166,9 @@ class View3DPage(QWidget):
         self.component_label = QLabel("分量")
         self.mode_label = QLabel("方式")
         self.colormap_label = QLabel("色标")
-        controls.addWidget(self.field_label)
-        controls.addWidget(self.field_combo, 1)
+        if not self.comparison:
+            controls.addWidget(self.field_label)
+            controls.addWidget(self.field_combo, 1)
         controls.addWidget(self.variable_label)
         controls.addWidget(self.variable_combo, 1)
         controls.addWidget(self.component_label)
@@ -181,7 +185,6 @@ class View3DPage(QWidget):
         controls.addWidget(self.scale_combo)
         controls.addWidget(self.class_label)
         controls.addWidget(self.class_combo)
-        layout.addLayout(controls)
 
         sliders = QHBoxLayout()
         self.slice_controls = QWidget()
@@ -233,7 +236,6 @@ class View3DPage(QWidget):
         self.load_view_button = QPushButton("载入视图")
         self.screenshot_button = QPushButton("保存截图")
         self.correspondence_button = QPushButton("空间对应…")
-        layout.addLayout(sliders)
         camera_row = QHBoxLayout()
         for widget in (self.view_combo, self.projection_combo, self.background_combo,
                        self.reset_button):
@@ -242,7 +244,12 @@ class View3DPage(QWidget):
         for widget in (self.save_view_button, self.load_view_button,
                        self.screenshot_button, self.correspondence_button):
             camera_row.addWidget(widget)
-        layout.addLayout(camera_row)
+        from .responsive import ControlStrip
+        from .language import current
+        self.control_strip=ControlStrip(self,(controls,sliders,camera_row))
+        layout.addWidget(self.control_strip)
+        if current():
+            current().changed.connect(self.control_strip.arrange)
 
         self.canvas = Canvas(self)
         layout.addWidget(self.canvas, 1)
@@ -252,6 +259,7 @@ class View3DPage(QWidget):
         self.info.setStyleSheet("color:#4a5568;")
         self.info.setWordWrap(True)
         self.probe = QLabel("")
+        self.probe.setWordWrap(True)
         self.probe.setStyleSheet("color:#2b6cb0;")
         status.addWidget(self.info, 1)
         status.addWidget(self.probe)
@@ -296,6 +304,12 @@ class View3DPage(QWidget):
                       self.colormap_combo):
             combo.setMinimumWidth(90 if compact else 100)
             combo.setMaximumWidth(210 if compact else 16777215)
+        if compact:
+            self.variable_combo.setMinimumWidth(218)
+            self.variable_combo.setMaximumWidth(16777215)
+            self.mode_combo.setMinimumWidth(118)
+            self.opacity_slider.setMinimumWidth(68)
+            self.control_strip.timer.start(0)
         self.info.setVisible(not compact)
         self.streamlines_check.setVisible(not compact)
 
@@ -404,17 +418,44 @@ class View3DPage(QWidget):
     def _on_field_activated(self, field_set_id: str) -> None:
         self.load_field_set(field_set_id)
 
-    def set_run(self, run_id: str) -> None:
+    def set_run(self, run_id: str, field_id: str = "", variable: str = "") -> None:
+        from .language import variable_label
+        self._requested_run = run_id
+        self._requested_field = field_id
         fields = self.context.catalog.field_sets(run_id)
         self.field_combo.blockSignals(True)
         self.field_combo.clear()
-        self._pending_field_set = ""
         for row in fields:
-            self.field_combo.addItem(
-                f"{row['title'] or row['stage'] or row['name']} · {str(row['format']).upper()}", row["id"])
+            label = row["title"] or row["stage"] or row["name"]
+            time = f"{row['time_s']/86400:.12g} d · " if row["time_s"] is not None else ""
+            if label.startswith("Snapshot · "):
+                label = "快照"
+            variable_label(self.field_combo, f"{time}{label} · {str(row['format']).upper()}", row["id"])
+        index = self.field_combo.findData(field_id) if field_id else 0
+        # A removed comparison field must not silently change the time being compared.
+        self.field_combo.setCurrentIndex(index if self.comparison else max(0, index))
         self.field_combo.blockSignals(False)
-        if fields:
-            self.load_field_set(str(fields[0]["id"]))
+        if fields and self.field_combo.currentIndex() >= 0:
+            selected = str(self.field_combo.currentData())
+            if selected != self._pending_field_set or variable or self._array is None:
+                self.load_field_set(selected, variable=variable)
+        else:
+            self._pending_field_set = self._run_id = ""
+            self.variable_combo.clear()
+            self._clear_scene()
+
+    def _clear_scene(self):
+        self.renderer.RemoveAllViewProps()
+        self.streamlines_renderer.RemoveAllViewProps()
+        self._props.clear()
+        self._array = self._reader = self._image_data = self._image = None
+        self._volume_mapper = self._streamlines_mapper = self._streamlines_polydata = None
+        self._scalar_bar = self._streamlines_scalar_bar = None
+        self._displayed_field_id = ""
+        self._camera_initialised = False
+        self.probe.clear()
+        self.grid_note.clear()
+        self.canvas.set_image(QImage())
 
     def _populate_variables(self, field_set_id: str) -> None:
         rows = variable_rows(self.context.catalog, field_set_id)
@@ -426,8 +467,8 @@ class View3DPage(QWidget):
                 label += f" [{row['unit']}]"
             if not row["native"]:
                 label += " · 派生"
-            self.variable_combo.addItem(label, row["key"])
-        self.variable_combo.blockSignals(False)
+            from .language import variable_label
+            variable_label(self.variable_combo,label,row["key"])
         keys = {row["key"] for row in rows}
         self._pore_field = next((key for key in ("pore_candidate", "end_porosity", "porosity", "start_porosity")
                                  if key in keys), "")
@@ -438,11 +479,12 @@ class View3DPage(QWidget):
             index = self.variable_combo.findData(preferred)
             if index >= 0:
                 self.variable_combo.setCurrentIndex(index)
+        self.variable_combo.blockSignals(False)
 
     def _field_changed(self) -> None:
         field_set_id = self.field_combo.currentData()
         if field_set_id:
-            self.load_field_set(str(field_set_id))
+            self.load_field_set(str(field_set_id), variable=str(self.variable_combo.currentData() or ""))
 
     def _load_array(self) -> bool:
         field_set_id = self.field_combo.currentData() or self._pending_field_set
@@ -616,7 +658,12 @@ class View3DPage(QWidget):
     def _render_current(self) -> None:
         self._show_mode_controls()
         if not self._load_array() or self._image_data is None:
+            if self._pending_field_set or self._displayed_field_id:
+                self._clear_scene()
+                self.info.setVisible(True)
             return
+        if self.comparison:
+            self.info.hide()
         import vtk
 
         for prop in self._props:

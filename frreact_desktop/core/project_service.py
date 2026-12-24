@@ -175,6 +175,11 @@ class ProjectService:
         project = self.catalog.get_project(project_id)
         if project:
             root = Path(project["store_path"])
+            # A chemistry revision must never update an archived run's model.json.
+            independent = bool(spec.get("gem_ct") or model_id.startswith("mdl_gem_"))
+            if independent:
+                from ..paths import VAR_DIR
+                root = VAR_DIR / "requests" / "gem-ct"
             payload = {
                 "id": revision.id, "model_id": model_id, "revision": revision_number,
                 "content_hash": content_hash, "note": note, "created": revision.created,
@@ -183,10 +188,14 @@ class ProjectService:
             directory = root / "revisions" / model_id
             directory.mkdir(parents=True, exist_ok=True)
             target = directory / f"r{revision_number:04d}.json"
-            target.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
-                              encoding="utf-8")
-            (root / "model.json").write_text(
-                json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            data = json.dumps(payload, ensure_ascii=False, indent=2)
+            if independent:
+                target = directory / (revision.id+".json")
+                with target.open("x",encoding="utf-8") as stream:
+                    stream.write(data)
+            else:
+                target.write_text(data,encoding="utf-8")
+                (root / "model.json").write_text(data,encoding="utf-8")
         self.catalog.upsert_revision(revision)
         self.catalog.audit("create_revision", "model_revision", revision.id,
                            {"revision": revision_number, "hash": content_hash})

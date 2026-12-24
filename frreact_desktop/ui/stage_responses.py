@@ -76,6 +76,18 @@ VIEWS={
         ('role','用途'),('support','空间范围'),('kind','类型'),('basis','基准'),('source','原件'),
         ('location','位置'),('field','字段'),('csv_cell','CSV 坐标'),('source_sha256','原件 SHA-256')])
 }
+GEM_VIEWS={
+    'minerals':('矿物库存','可反应库存，单位 mol。按同格各材料的总量统计增减，减量取正值。孔喉库存已包含在内。',[
+        ('mineral','矿物'),('stage_mol','阶段净变化'),('from_A0_mol','相对 A0'),('gain','各格增量之和'),
+        ('loss','各格减量之和'),('start_mol','阶段初'),('end_mol','阶段末'),('A0_mol','A0'),
+        ('appeared','从零转正格数'),('disappeared','从正转零格数')]),
+    'elements':('元素库存','单位 mol。移动水与膜水列给出储水后库存变化。边界通量另计。S 为氧化硫，Sred 为还原硫。',[
+        ('element','组分'),('stage_mol','固相净变化'),('from_A0_mol','固相相对 A0'),
+        ('mobile_mol','移动水变化'),('film_mol','膜水变化'),('start_mol','固相阶段初'),('end_mol','固相阶段末')]),
+    'feedback':('水力反馈','采用本样品端点的压力重解结果。孔喉占用量与可供沉淀的指定容量单列。',[
+        ('quantity','物理量'),('unit','单位'),('start','阶段初'),('end','阶段末'),('delta','阶段净变化'),
+        ('A0_value','本样品 A0')])
+}
 TEXT=set('domain component backend phase element mineral native group analyte kind unit basis raw comparison qualifier role support source location field csv_cell source_sha256 quantity'.split())
 LABELS={
     'pore':'孔体积','throat_fill':'孔喉占用体积','qx':'X 向内面通量','qy':'Y 向内面通量','qz':'Z 向内面通量',
@@ -131,6 +143,10 @@ class StageResponsePage(QWidget):
         self.target.setWordWrap(True)
         fields.addWidget(self.basis)
         fields.addWidget(self.target,1)
+        self.changes=QPushButton('固相逐格变化…')
+        self.changes.hide()
+        self.changes.clicked.connect(self._show_changes)
+        fields.addWidget(self.changes)
         layout.addLayout(fields)
         self.table=QTableWidget()
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -149,11 +165,17 @@ class StageResponsePage(QWidget):
         self.visible_rows = []
 
     def load(self,job):
+        self.gem=job.get('kind')=='gem-ct'
+        self.job=job
+        self.views=GEM_VIEWS if self.gem else VIEWS
+        self.basis.model().item(0).setEnabled(not self.gem)
+        if self.gem and self.basis.currentData()=='change':
+            self.basis.setCurrentIndex(self.basis.findData('end'))
         selected=self.stage.currentData()
         view=self.view.currentData()
         self.view.blockSignals(True)
         self.view.clear()
-        for key,(title,_,_) in VIEWS.items():
+        for key,(title,_,_) in self.views.items():
             if key in PAIRED_VIEWS and job.get('kind')!='benchmark':
                 continue
             if key in INHERITANCE_VIEWS and job.get('kind')!='geohistory':
@@ -169,7 +191,13 @@ class StageResponsePage(QWidget):
         self.stage.clear()
         self.error=''
         try:
-            self.data=stage_responses(job)
+            if self.gem:
+                from ..core.gem_fields import responses
+                self.data=responses(job['catalog'],job['id'])
+                if not self.data:
+                    self.error='等待第一个阶段末归档。已发布的 A0 可从场数据打开。'
+            else:
+                self.data=stage_responses(job)
         except (OSError,ValueError,KeyError,TypeError,csv.Error) as exc:
             self.data=[]
             self.error=f'阶段收支待核 · {exc}'
@@ -192,7 +220,7 @@ class StageResponsePage(QWidget):
 
     def _render(self):
         view=self.view.currentData()
-        _,hint,columns=VIEWS[view]
+        _,hint,columns=self.views[view]
         previous = self.phase
         self.visible_rows=[]
         self.table.setRowCount(0)
@@ -234,7 +262,7 @@ class StageResponsePage(QWidget):
             hint=f"本样品 A0 至 {marker['fluid']} 末。{prefix}减量以正值列出。{hint}"
         self.note.setText(hint if raw else empty or '该阶段没有逐项观测。')
         self.note.setToolTip(f"{origin} → {item['marker']['checkpoint']}")
-        if view in ('minerals','mineral_change','hosts','phases'):
+        if view in ('minerals','mineral_change','hosts','phases') or (self.gem and view=='elements'):
             for i,row in enumerate(self.visible_rows):
                 if len(self.visible_rows)==1 or (previous and previous==row.get('mineral',row.get('phase'))):
                     self.table.selectRow(i)
@@ -244,12 +272,20 @@ class StageResponsePage(QWidget):
     def _update_target(self):
         selected = self.table.selectionModel().selectedRows()
         self.phase = ''
+        self.change_row=None
+        show=getattr(self,'gem',False) and self.view.currentData() in ('minerals','elements')
+        self.changes.setVisible(show)
         if len(selected)==1 and selected[0].row()<len(self.visible_rows):
             row = self.visible_rows[selected[0].row()]
             self.phase = row.get('mineral') or row.get('phase','')
+            if show:
+                self.change_row=row
+        self.changes.setEnabled(bool(self.change_row))
         self.basis.setEnabled(bool(self.phase))
         if self.phase:
             message = f'{self.phase} · {self.basis.currentText()} · mol 矿物（本运行，格内各材料合计）'
+        elif show and self.view.currentData()=='elements' and self.visible_rows:
+            message = '点固相逐格变化可查净增、净减和原始基质体素数。' if self.change_row else '选择元素后可查固相逐格变化。'
         elif self.view.currentData() in ('minerals','mineral_change','hosts','phases') and self.visible_rows:
             message = '选中一行矿物后，可用顶部按钮打开该矿物的场。'
         else:
@@ -257,16 +293,34 @@ class StageResponsePage(QWidget):
         self.target.setText(message)
         self.targetChanged.emit()
 
+    def _show_changes(self):
+        from PySide6.QtWidgets import QMessageBox
+        from ..core.gem_fields import cell_changes
+        from .cell_changes import CellChanges
+        if not self.gem or not self.change_row:
+            return
+        try:
+            result=cell_changes(self.job['catalog'],self.job['id'],self.change_row)
+        except (OSError,ValueError,KeyError,TypeError,IndexError,EOFError) as exc:
+            QMessageBox.warning(self,'无法核验逐格变化',str(exc))
+            return
+        dialog=CellChanges(result,self)
+        dialog.exec()
+        dialog.deleteLater()
+
     def field_payload(self, catalog, run_id):
         if not self.phase or self.stage.currentIndex()<0:
             raise ValueError('请先选择阶段和矿物')
         item = self.data[self.stage.currentIndex()]
+        if self.gem:
+            from ..core.gem_fields import mineral_target
+            return mineral_target(catalog,run_id,item,self.phase,self.basis.currentData())
         return mineral_field(catalog, run_id, item, self.phase, self.basis.currentData())
 
     def _copy(self):
         if not self.visible_rows:
             return
-        columns=VIEWS[self.view.currentData()][2]
+        columns=self.views[self.view.currentData()][2]
         ids=['task','sample','fluid','time_s','stage_start','checkpoint','database_sha256']
         if self.view.currentData() in ('minerals','hosts','feedback','elements'):
             ids+=['A0','checkpoint_sha256','backend']

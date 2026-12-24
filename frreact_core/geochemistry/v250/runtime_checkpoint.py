@@ -123,6 +123,23 @@ class Checkpoint:
         stop = self.cells if stop is None else stop
         if not (type(start) is int and type(stop) is int and 0 <= start <= stop <= self.cells):
             raise ValueError("Requested cell span is outside the grid")
+        rows = None
+        layout = self.manifest['metadata'].get('cell_storage')
+        if layout is not None:
+            if layout != "ct-trial-arrays/1":
+                raise ValueError("Unsupported cell storage layout")
+            from io import BytesIO
+            from zipfile import BadZipFile
+            import numpy as np
+            from .ct_verification_store import physical_rows
+            try:
+                with np.load(BytesIO(self.read_artifact('trial.npz')), allow_pickle=False) as arrays:
+                    data = dict(arrays)
+                if data['pressure_Pa'].shape != (self.cells,):
+                    raise ValueError("Wrong CT array length")
+                rows = physical_rows(data, start, stop)
+            except (KeyError, BadZipFile) as exc:
+                raise ValueError("Invalid CT array archive") from exc
         for block in self.manifest["blocks"]:
             lo, hi = block["first"], block["stop"]
             if hi <= start or lo >= stop:
@@ -136,6 +153,13 @@ class Checkpoint:
                 if type(record.get("cell")) is not int or record["cell"] != expected:
                     raise ValueError("Checkpoint cell order differs from its manifest")
                 if start <= expected < stop:
+                    if rows is not None:
+                        if record != {"cell":expected}:
+                            raise ValueError("Noncanonical CT cell index")
+                        try:
+                            record = next(rows)
+                        except (IndexError, StopIteration, KeyError) as exc:
+                            raise ValueError("Incomplete CT array state") from exc
                     yield record
 
     def read_artifact(self, name):

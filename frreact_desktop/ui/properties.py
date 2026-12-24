@@ -16,6 +16,7 @@ STATUS_STYLE = {
     "COMPLETED": ("已完成", "#2f855a", "#e6fffa"),
     "RUNNING": ("运行中", "#2b6cb0", "#ebf8ff"),
     "PAUSED": ("已暂停", "#b7791f", "#fffbea"),
+    "CANCELLED": ("已取消", "#526070", "#edf2f7"),
     "FAILED": ("失败", "#c53030", "#fff5f5"),
     "REJECTED": ("已拒绝", "#c53030", "#fff5f5"),
     "QUEUED": ("排队中", "#805ad5", "#faf5ff"),

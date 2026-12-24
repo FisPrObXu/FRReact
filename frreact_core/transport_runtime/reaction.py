@@ -17,6 +17,7 @@ from geochemistry.v250.class_hydraulics import ClassFlow
 from geochemistry.v250.class_material import MaterialState, restrict_precipitation
 from geochemistry.v250.implicit_transport import DIRECT_SOLVER, ImplicitTransport, SYMMETRIC_PATTERN_ORDERING
 from geochemistry.v250.interface_routing import SharedReactionOwners
+from geochemistry.v250.multisite import ReactionOwners
 from geochemistry.v250.mpi_reaction_transport import MpiPartitionedReaction
 from project_results.store import ProjectResultStore, _path_lock
 from project_results.workflow import WorkflowRegistry
@@ -60,7 +61,7 @@ def native_setup(data, layout, *, routing=None):
         limits = material.precipitation_limits(water)
     else:
         target = material.ids[data['target']] if 'target' in data else '4'
-        owners = (interface_domains.ReactionOwners.from_material(material,layout,target) if routing is None
+        owners = (ReactionOwners.from_material(material,layout,target) if routing is None
                   else SharedReactionOwners.from_material(material,layout,target,routing))
         native_stock, site_mask = owners.stock(), owners.masks()
         limits = owners.limits(layout)

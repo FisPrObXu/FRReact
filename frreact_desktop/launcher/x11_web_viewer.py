@@ -23,11 +23,12 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 from PIL import ImageGrab
 
 LOG_PATH = Path(__file__).resolve().parents[1] / "var" / "log" / "x11_web_viewer.log"
+ICON_PATH = Path(__file__).resolve().parents[1] / "assets" / "FRReact.ico"
 
 
 def log(message: str) -> None:
@@ -250,6 +251,7 @@ HTML = """<!doctype html>
 <html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>FRReact Desktop 本地显示</title>
+<link rel="icon" href="/favicon.ico?token=__ICON_TOKEN__" type="image/x-icon">
 <style>
  html,body{margin:0;height:100%;background:#111827;color:#e5e7eb;font:13px system-ui,sans-serif}
  #bar{display:flex;gap:10px;align-items:center;padding:6px 10px;background:#1f2937}
@@ -336,8 +338,11 @@ class Handler(BaseHTTPRequestHandler):
         if not self._token_ok(parsed):
             return self._send(403, b"forbidden", "text/plain")
         if parsed.path == "/":
-            return self._send(200, HTML.replace("__TOKEN__", json.dumps(self.viewer.token)).encode(),
+            page = HTML.replace("__ICON_TOKEN__", quote(self.viewer.token, safe=""))
+            return self._send(200, page.replace("__TOKEN__", json.dumps(self.viewer.token)).encode(),
                               "text/html; charset=utf-8")
+        if parsed.path == "/favicon.ico":
+            return self._send(200, ICON_PATH.read_bytes(), "image/x-icon")
         if parsed.path == "/frame":
             try:
                 data = self.viewer.frame()

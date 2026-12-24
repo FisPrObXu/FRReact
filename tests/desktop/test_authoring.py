@@ -231,6 +231,54 @@ class Authoring(unittest.TestCase):
         self.assertEqual([r.stages[1]["temperature_C"] for r in page._inputs()], [92, 99])
         self.assertEqual(self.spec["stages"][1]["temperature_C"], 90.)
 
+    def test_ct_grid_preflight_before_submission(self):
+        from zipfile import ZipFile
+        from frreact_desktop.ui.compute_manager import NewRunDialog
+        model = deepcopy(self.spec)
+        ct = model["ct_source"]
+        codes = [2,8,13,21,94]
+        raw = bytes(codes[i % len(codes)] for i in range(12**3))
+        ct["class_voxel_counts"] = {str(k):raw.count(k) for k in codes}
+        path = self.root/"ct.zip"
+        with ZipFile(path,"w") as archive:
+            archive.writestr("labels.raw",raw)
+        ct["archive_sha256"] = sha256(path.read_bytes()).hexdigest()
+        meta = dict(container=str(path),roi_id=ct["roi_id"],arrays=dict(rock_phase_labels=dict(
+            shape_zyx=[12]*3,axis_order="ZYX",sha256=sha256(raw).hexdigest(),dtype="uint8",member="labels.raw")))
+        model["materials"][-1].update(material_kind="fill",initial_state="reopened",porosity=1.,
+                                      solid_mineral_fractions={},restricted_precipitation_phases=["Salt"])
+        model["minerals"].append(dict(name="Salt",permission="equilibrium",finite=True,molar_volume_m3_mol=1e-5))
+        for row in model["materials"]:
+            row["phase_rules"] = {p:dict(site=dict(priority=1,weight=1.),volume=True,dissolve=True)
+                                  for p in ("Quartz","Magnetite","Salt")}
+        derive(model)
+        self.catalog.upsert_database(DatabaseRef(id="db",name="Test",sha256="a"*64,minerals=["Quartz","Magnetite","Salt"]))
+        self.catalog.upsert_revision(ModelRevision(id="v2",name="r0002",model_id="m",revision=2,
+                                                  spec=model,content_hash=scientific_hash(model)))
+        dialog = NewRunDialog(self.ctx)
+        self.addCleanup(dialog.deleteLater)
+        dialog.revision_combo.setCurrentIndex(dialog.revision_combo.findData("v2"))
+        dialog.job.ranks.setValue(2)
+        request = dialog._build_request()
+        with patch.object(self.catalog,"get_field_set",return_value={"meta_json":json.dumps(meta)}), \
+                patch.object(dialog,"_build_request",return_value=request):
+            dialog.run_preflight()
+            text = dialog.preview.toPlainText()
+            self.assertIn("64/64",text)
+            self.assertIn("区 2、21",text)
+            self.assertIn("界面区 94",text)
+            self.assertTrue(dialog.submit_button.isEnabled(),text)
+            request.spec["materials"][3]["phase_rules"]["Quartz"]["site"] = None
+            dialog.run_preflight()
+            text = dialog.preview.toPlainText()
+            self.assertIn("ZYX (0, 0, 0)",text)
+            self.assertIn("沉淀权限冲突 Quartz",text)
+            self.assertFalse(dialog.submit_button.isEnabled())
+            path.write_bytes(b"damaged")
+            dialog.run_preflight()
+            self.assertIn("指纹",dialog.preview.toPlainText())
+            self.assertFalse(dialog.submit_button.isEnabled())
+
     def test_task_metadata_and_preflight(self):
         from frreact_desktop.ui.compute_manager import NewRunDialog
         page = ExperimentDesignerPage(self.ctx)

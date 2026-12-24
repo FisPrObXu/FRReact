@@ -226,9 +226,11 @@ class ReactionOwners:
     def shared_body_capacity(self):
         """Build the actual Class 2/3 support and the flexible Class 1 support."""
         material = self.mobile
-        body = np.isin(material.ids, ('2','3'))
+        body_ids = tuple(str(x) for x in getattr(material, 'body_ids', ('2','3')))
+        body = np.isin(material.ids, body_ids)
         configured = material.weights > 0.
-        if (body.sum() != 2 or not np.array_equal(configured[body][0], configured[body][1])
+        if (not body_ids or body.sum() != len(body_ids) or len(configured[body]) < 1
+                or not np.all(configured[body] == configured[body][0])
                 or not material.volume_phases[body].all()):
             raise ValueError('Class 2/3 shared capacity requires the registered common wetted body support')
         allowed = configured[None,:,:] & (material.contact > 0.)[:,:,None]
@@ -243,7 +245,7 @@ class ReactionOwners:
         enabled = eligible_body.any(axis=1)
         phase_masks = np.stack((mobile & enabled[:,None], exclusive & body_constraint[:,None]),axis=1)
         site_masks = np.stack((wetted, wetted & body),axis=1)
-        free = np.maximum(0., np.minimum(material.pore(),material.pore(selected=False)))
+        free = np.minimum(material.usable_pore(),material.usable_pore(selected=False))
         volume = (material.stock-material.fixed_stock)*material.vm
         accessible = np.einsum('ncg,ngp->ncp',site_masks,volume)
         available = np.einsum('ncg,ng->nc',site_masks,free)
@@ -254,12 +256,12 @@ class ReactionOwners:
         return SharedBodyCapacity(self.stock(), pad_film(accessible), pad_film(available),
                                   pad_film(phase_masks), material.vm)
 
-    def redistribute_stock(self, native_stock):
+    def redistribute_stock(self, native_stock, *, delta=None):
         """Apply each domain's return within its own class capacity before joining."""
         n = len(self.mobile.volume)
         mobile, film = replace(self.mobile), replace(self.film)
-        mobile.apply(native_stock[:n])
-        film.apply(native_stock[n:])
+        mobile.apply(native_stock[:n], delta=None if delta is None else delta[:n])
+        film.apply(native_stock[n:], delta=None if delta is None else delta[n:])
         result = mobile.stock.copy()
         result[self.cells] += film.stock
         return result

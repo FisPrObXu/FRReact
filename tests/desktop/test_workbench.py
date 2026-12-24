@@ -133,7 +133,7 @@ class LifecycleTests(unittest.TestCase):
         from frreact_desktop.ui.remove_dialog import confirm_delete
         from types import SimpleNamespace
         ctx=SimpleNamespace(project_service=self.service)
-        with patch("frreact_desktop.ui.remove_dialog.QInputDialog.getText",return_value=("删除",False)):
+        with patch("frreact_desktop.ui.remove_dialog.QInputDialog.getText",return_value=("delete",False)):
             confirm_delete(None,ctx,"run",[self.run.id])
         self.assertTrue(self.folder.exists())
         self.assertIsNotNone(self.cat.get_run(self.run.id))

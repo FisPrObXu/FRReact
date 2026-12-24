@@ -1,7 +1,7 @@
 {
   "affiliation": "Nanjing University, School of Earth Science and Engineering",
   "author": "Jingbo Xu",
-  "desktop": "0.3.26",
+  "desktop": "0.3.28",
   "hydraulic_core": "1.9.1",
   "license": "MIT",
   "license_scope": "cleared FRReact code only",
@@ -19,5 +19,6 @@
     "upstream_sha256": "4d165c23c8e1c7223d7d74b82fd1a812431da4ab28ffbd6d4481cd868f9c8623"
   },
   "python": "3.12.3",
-  "release": "2.5.33"
+  "release": "2.5.33",
+  "tag": "v2.5.33-preview.20261224"
 }

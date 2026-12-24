@@ -1,13 +1,4 @@
-#!/usr/bin/env python3
-"""CTPro v1.3 Flow Simulator workbench.
-
-A dependency-free local web GUI and job queue around the existing
-``ctpro_rock3d`` OpenLB solver.  It deliberately does not implement LBM in
-Python and does not claim unimplemented multiphase/anisotropic/reactive models.
-
-Launch:
-    python3 gui/flow_workbench.py --port 8765
-"""
+"""Local project data, queue and hydraulic solver functions for FRReact."""
 
 from __future__ import annotations
 
@@ -28,20 +19,18 @@ import threading
 import time
 import zipfile
 from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 from vti import array_slice, parse_vti, raw_labels_to_vti
 from structure_package import (build_flow_labels, build_flow_labels_from_hydraulic,
                                derive_raw_geometry, find_manifest, validate_structure_package)
-import analysis_v15 as analysis15
+import field_analysis as analysis15
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 from ctpro_version import VERSION, SOLVER_RELATIVE
-GUI_ROOT = Path(__file__).resolve().parent
-STATIC = GUI_ROOT / "static"
 V162_ROOT = ROOT / "reports" / "flow_v1_6_2"
 V162_PROJECTS = V162_ROOT / "projects"
 V17_ROOT = ROOT / "reports" / "flow_v1_7"
@@ -57,15 +46,15 @@ try:
 except Exception:  # GUI must still start and report the missing module
     v162_projects_mod = None
 try:
-    import v18_routes as v18_routes_mod
+    from legacy_workbench import run_records as v18_routes_mod
 except Exception:  # GUI must still start and report the missing module
     v18_routes_mod = None
 try:
-    import v181_routes as v181_routes_mod
+    from legacy_workbench import project_records as v181_routes_mod
 except Exception:  # GUI must still start and report the missing module
     v181_routes_mod = None
 try:
-    import v182_routes as v182_routes_mod
+    from legacy_workbench import validation as v182_routes_mod
 except Exception:  # GUI must still start and report the missing module
     v182_routes_mod = None
 try:
@@ -5000,20 +4989,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urlparse(self.path)
+        if not parsed.path.startswith("/api/"):
+            return self._json(410, {"error": "Use FRReact Desktop"})
         qs = parse_qs(parsed.query)
         try:
             if parsed.path.startswith("/api/rc3/"):
                 if not _rc3_local(self):
                     return self._json(404, {"error": "not found"})
-                import rc3_routes
+                import reaction_records
                 if parsed.path == "/api/rc3/artifact":
-                    data, name, mime = rc3_routes.artifact(qs)
+                    data, name, mime = reaction_records.artifact(qs)
                     return self._binary(data,mime,name)
-                return self._json(200, rc3_routes.read(parsed.path.removeprefix("/api/rc3/"), qs))
-            if parsed.path == "/geochemistry/scenario-builder":
-                if not _rc3_local(self):
-                    return self._json(404, {"error": "not found"})
-                return self._static("/rc3.html")
+                return self._json(200, reaction_records.read(parsed.path.removeprefix("/api/rc3/"), qs))
             if parsed.path == "/api/health":
                 return self._json(200, {"status": "ok", "version": VERSION,
                                         "solver": str(SOLVER.relative_to(ROOT)),
@@ -5301,7 +5288,7 @@ class Handler(BaseHTTPRequestHandler):
                     "region_to_chemistry": [],
                 }
                 return self._json(200, data)
-            return self._static(parsed.path)
+            return self._json(404, {"error": "unknown endpoint"})
         except Exception as exc:
             return self._json(400, {"error": str(exc)})
 
@@ -5317,8 +5304,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(403, {"error": "local same-origin requests only"})
                 if self.headers.get_content_type() != "application/json" or not (0 < int(self.headers.get("Content-Length", "0")) <= 2_000_000):
                     return self._json(400, {"error": "invalid RC3 request body"})
-                import rc3_routes
-                return self._json(200, rc3_routes.write(parsed.path.removeprefix("/api/rc3/"), self._body()))
+                import reaction_records
+                return self._json(200, reaction_records.write(parsed.path.removeprefix("/api/rc3/"), self._body()))
             body = self._body()
             if parsed.path == "/api/v162/project/inspect":
                 if v162_projects_mod is None:
@@ -5454,7 +5441,7 @@ class Handler(BaseHTTPRequestHandler):
             if parsed.path == "/api/v16/validate":
                 return self._json(410, {"error": "v1.6 figure route retired; project results live in project/results"})
             if parsed.path == "/api/v16/generate":
-                return self._json(410, {"error": "v1.6 figure route retired; use /figures_v182.html"})
+                return self._json(410, {"error": "Use FRReact Desktop"})
             if parsed.path == "/api/analysis/viewer/build":
                 return self._json(200, build_viewer(body))
             if parsed.path == "/api/analysis/diagnose":
@@ -5505,12 +5492,6 @@ class Handler(BaseHTTPRequestHandler):
 
     def _file(self, p: Path) -> None:
         data = p.read_bytes()
-        if rel == "v181.html":
-            if _rc3_local(self):
-                data = data.replace(b'<div class="spacer"></div>', b'<a class="btn small" href="/geochemistry/scenario-builder">Scenario Builder (RC3)</a><div class="spacer"></div>', 1)
-            display_version = f"v{VERSION}".encode("ascii")
-            data = data.replace(b"CTPro B v1.9.0</title>", b"CTPro B " + display_version + b"</title>", 1)
-            data = data.replace(b'class="ver">v1.9.0</span>', b'class="ver">' + display_version + b'</span>', 1)
         ctype = mimetypes.guess_type(str(p))[0] or "application/octet-stream"
         self.send_response(200)
         self.send_header("Content-Type", ctype)
@@ -5518,27 +5499,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(data)
-
-    def _static(self, path: str):
-        rel = "v181.html" if path in ("", "/") else path.lstrip("/")
-        p = (STATIC / rel).resolve()
-        if not within(p, STATIC) or not p.is_file():
-            return self._json(404, {"error": "not found"})
-        data = p.read_bytes()
-        if rel == "v181.html":
-            if _rc3_local(self):
-                data = data.replace(b'<div class="spacer"></div>', b'<a class="btn small" href="/geochemistry/scenario-builder">Scenario Builder (RC3)</a><div class="spacer"></div>', 1)
-            display_version = f"v{VERSION}".encode("ascii")
-            data = data.replace(b"CTPro B v1.9.0</title>", b"CTPro B " + display_version + b"</title>", 1)
-            data = data.replace(b'class="ver">v1.9.0</span>', b'class="ver">' + display_version + b'</span>', 1)
-        ctype = mimetypes.guess_type(str(p))[0] or "application/octet-stream"
-        self.send_response(200)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(data)
-
 
 if v182_routes_mod is not None:
     v182_routes_mod.configure({"ROOT": ROOT, "PROJECTS_ROOT": PROJECTS_ROOT})
@@ -5586,39 +5546,3 @@ def reconcile_geometry_runs() -> dict:
         except Exception:
             pass
     return {"marked": changed}
-
-
-def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int, default=8765)
-    args = ap.parse_args()
-    RUNS.mkdir(parents=True, exist_ok=True)
-    TMP.mkdir(parents=True, exist_ok=True)
-    PROJECTS_ROOT.mkdir(parents=True, exist_ok=True)
-    load_jobs()
-    recovered = recover_jobs()
-    if recovered["requeued"] or recovered["attached_monitors"]:
-        print(f"job recovery: requeued={recovered['requeued']} "
-              f"attached={recovered['attached_monitors']}", flush=True)
-    try:
-        stale = reconcile_geometry_runs()
-        if stale["marked"]:
-            print(f"stale geometry runs marked interrupted: {len(stale['marked'])}", flush=True)
-    except Exception as exc:
-        print(f"geometry reconciliation skipped: {exc}", file=sys.stderr)
-    if not SOLVER.is_file():
-        print(f"warning: solver not built: {SOLVER}", file=sys.stderr)
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
-    print(f"CTPro Flow Workbench: http://{args.host}:{args.port}/", flush=True)
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

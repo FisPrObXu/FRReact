@@ -73,7 +73,7 @@ class RegistrationTest(TestCase):
         self.assertEqual((b['state'],b['order'],b['accepted_clock_s'],b['target_s']),('QUEUED',2,0,700*YEAR))
         self.assertEqual((b['recovery_head']['id'],b['active_ranks'],b['attempted_end_s']),('initial-1',0,None))
         self.assertEqual(s['pending_dispatch'],[self.second])
-        self.assertEqual(len(s['geology']),4)
+        self.assertEqual(len(s['geology']),status.FORMAL_SAMPLES)
         self.assertEqual(before,self.file.read_bytes())
 
     def test_idle_pause_and_shared_fault(self):
@@ -125,6 +125,9 @@ class RegistrationTest(TestCase):
         from frreact_desktop.ui import compute_manager as manager
         app=QApplication.instance() or QApplication([])
         page=SimpleNamespace(schedule=QTableWidget(0,8),scheduler_label=QLabel())
+        page.schedule.setProperty("dataColumns", [1, 3])
+        page.schedule_created_column = manager.add_created_column(page.schedule, 3)
+        page.context = SimpleNamespace(catalog=SimpleNamespace(query=lambda *args: []))
         native=dict(task='ct-'+'a'*64, id='native',sample='native',kind='ct-experiment',
                     state='RUNNING',execution='正式运行',mpi_ranks=30,endpoints=[],request_id='r',
                     accepted_clock_s=100*YEAR,attempted_end_s=101*YEAR,accepted_fluid='G',
@@ -138,10 +141,11 @@ class RegistrationTest(TestCase):
             write(self.root/'var/run/ct/active-jobs.json',s)
             for submissions in ([],[dict(id='r',params_json=json.dumps(dict(dispatch=native)))]):
                 manager.ComputeManagerPage._show_schedule(page,submissions=submissions)
-                self.assertEqual(page.schedule.rowCount(),4)
+                self.assertEqual(page.schedule.rowCount(),status.FORMAL_SAMPLES)
                 self.assertIn('运行 1 项',page.scheduler_label.text())
-                self.assertEqual(page.schedule.item(3,1).text(),'native')
-                self.assertIn('已接受 G',page.schedule.item(3,7).text())
+                self.assertEqual(page.schedule.item(status.FORMAL_SAMPLES-1,1).text(),'native')
+                self.assertEqual(page.schedule.item(status.FORMAL_SAMPLES-1,page.schedule_created_column).text(),'—')
+                self.assertIn('已接受 G',page.schedule.item(status.FORMAL_SAMPLES-1,7).text())
         page.schedule.close()
         page.scheduler_label.close()
         app.processEvents()
@@ -155,13 +159,16 @@ class RegistrationTest(TestCase):
         self.active()
         app=QApplication.instance() or QApplication([])
         page=SimpleNamespace(schedule=QTableWidget(0,8),scheduler_label=QLabel())
+        page.schedule.setProperty("dataColumns", [1, 3])
+        page.schedule_created_column = manager.add_created_column(page.schedule, 3)
+        page.context = SimpleNamespace(catalog=SimpleNamespace(query=lambda *args: []))
         with patch.object(manager,'frreact_source_root',return_value=self.root):
             write(self.root/'var/run/ct/active-jobs.json',status.snapshot())
             manager.ComputeManagerPage._show_schedule(page)
             self.assertIn('下一项 fixture-1',page.scheduler_label.text())
             self.assertIn('新登记待接收 1 项',page.scheduler_label.text())
             self.assertIn('运行 1 项    使用 30 个 MPI 进程',page.scheduler_label.text())
-            self.assertEqual(page.schedule.rowCount(),4)
+            self.assertEqual(page.schedule.rowCount(),status.FORMAL_SAMPLES)
             self.assertEqual(page.schedule.item(0,4).text(),'100 年')
             self.assertEqual(page.schedule.item(1,4).text(),'0 天')
             self.assertEqual(page.schedule.item(1,6).text(),'700 年')

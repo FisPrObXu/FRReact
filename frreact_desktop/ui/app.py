@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QPalette
+from PySide6.QtGui import QColor, QFont, QIcon, QPalette
 from PySide6.QtWidgets import QApplication
 
 from .. import paths
@@ -21,6 +21,12 @@ from ..core.discovery import DiscoveryService
 
 def configure_application(app: QApplication) -> None:
     app.setApplicationName("FRReact Desktop")
+    app.setDesktopFileName("frreact-desktop")
+    assets = Path(__file__).resolve().parents[1] / "assets"
+    icon = QIcon(str(assets / "FRReact.ico"))
+    if not icon.availableSizes():
+        icon = QIcon(str(assets / "FRReact.png"))
+    app.setWindowIcon(icon)
     app.setOrganizationName("FRReact")
     app.setApplicationVersion(APP_VERSION)
     app.setStyle("Fusion")
@@ -464,6 +470,9 @@ def main(argv: list[str] | None = None) -> int:
     context = AppContext(catalog)
     window = MainWindow(context, auto_scan=args.scan or args.scan_external,
                         scan_external=args.scan_external)
+    # Destroy the parent tree while Qt still processes DeferredDelete. Leaving
+    # individual button wrappers to PySide's interpreter shutdown is unordered.
+    app.aboutToQuit.connect(window.deleteLater)
     window.show()
     if os.environ.get("FRREACT_REMOTE_VIEW") == "1":
         # The local Xvfb has no window manager; pin the window at the root origin

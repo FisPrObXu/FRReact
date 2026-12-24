@@ -281,7 +281,14 @@ class DiscoveryService:
             )
             self.catalog.upsert_database(database)
             self.report.databases += 1
-        return len(entries)
+        from .databases import register_continuous
+        try:
+            continuous = register_continuous(self.catalog)
+        except (OSError, ValueError, KeyError) as exc:
+            self.report.errors.append(f"continuous HT: {exc}")
+            continuous = 0
+        self.report.databases += continuous
+        return len(entries) + continuous
 
     # ----------------------------------------------------------------- projects
     def import_project(self, project_dir: Path, origin: str) -> None:

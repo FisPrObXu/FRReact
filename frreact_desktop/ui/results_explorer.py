@@ -22,8 +22,9 @@ from ..core.object_model import COMPARISON_PROJECT, TEMPORARY_PROJECT
 from ..core.object_model import RunStatus
 from ..core.result_labels import missing_database as _missing_database, field_note as _field_note
 from .properties import STATUS_STYLE
+from .run_time import CreatedItem, add_created_column
 
-STATUS_ORDER = ["COMPLETED", "RUNNING", "PAUSED", "QUEUED", "DRAFT",
+STATUS_ORDER = ["COMPLETED", "RUNNING", "PAUSED", "CANCELLED", "QUEUED", "DRAFT",
                 "FAILED", "REJECTED", "ARCHIVED", "SUPERSEDED"]
 
 
@@ -76,8 +77,16 @@ class ResultsExplorer(QWidget):
         header.addStretch(1)
         self.summary = QLabel("")
         self.summary.setStyleSheet("color:#4a5568;")
+        from .cell_fields import browse_fields
+        self.cell_fields = QPushButton("逐格字段…")
+        self.cell_fields.setToolTip("打开 CT 结果中的 HEAD.json，查看选定时刻的压力、孔容、固体和水域组分")
+        self.cell_fields.clicked.connect(lambda: browse_fields(self))
+        header.addWidget(self.cell_fields)
         self.scope = QComboBox()
         self.scope.addItem("科研成果", "overview")
+        self.scope.addItem("CT · 模型阶段", "gem-history")
+        self.scope.addItem("GEMS3K · 四天换液", "gem-short")
+        self.scope.addItem("GEMS3K · 55R 三档流量", "gem-flows")
         self.scope.addItem("当前项目的全部运行", "all")
         self.scope.addItem("CT 观测资料", "observations")
         self.scope.addItem("含归档项目的全部运行", "archive")
@@ -157,6 +166,9 @@ class ResultsExplorer(QWidget):
         facets.addWidget(self.grid_filter)
         facets.addWidget(QLabel("流体"))
         facets.addWidget(self.fluid_filter)
+        facets.addStretch(1)
+        layout.addLayout(facets)
+        facets = QHBoxLayout()
         facets.addWidget(QLabel("矿物相"))
         facets.addWidget(self.mineral_filter)
         facets.addWidget(QLabel("模型版本"))
@@ -185,27 +197,34 @@ class ResultsExplorer(QWidget):
         self.view_button = QPushButton("三维查看")
         self.analyze_button = QPushButton("分析")
         self.compare_button = QPushButton("比较所选 (2)")
-        self.compare3d_button = QPushButton("三维比较 (2)")
+        self.compare3d_button = QPushButton("三维比较")
+        self.compare3d_button.setToolTip("选择一条计算比较不同时刻，或选择两条计算分别选场。")
         self.favorite_button = QPushButton("收藏 / 取消")
         self.archive_button = QPushButton("归档")
-        self.delete_button = QPushButton("删除…")
+        self.delete_button = QPushButton("删除计算结果…")
         self.export_csv_button = QPushButton("导出清单 CSV")
         self.report_button = QPushButton("导出运行报告…")
         self.failure_button = QPushButton("失败汇总…")
         self.param_compare_button = QPushButton("参数比较 (2)")
         for button in (self.open_button, self.view_button, self.analyze_button,
                        self.compare_button, self.compare3d_button,
-                       self.param_compare_button, self.favorite_button,
-                       self.archive_button, self.delete_button, self.export_csv_button,
-                       self.report_button, self.failure_button):
+                       self.param_compare_button):
             actions.addWidget(button)
         actions.addStretch(1)
         self.only_favorites = QPushButton("仅收藏")
         self.only_favorites.setCheckable(True)
         actions.addWidget(self.only_favorites)
         layout.addLayout(actions)
+        files = QHBoxLayout()
+        for button in (self.export_csv_button, self.report_button, self.failure_button,
+                       self.favorite_button, self.archive_button):
+            files.addWidget(button)
+        files.addStretch(1)
+        files.addWidget(self.delete_button)
+        layout.addLayout(files)
 
         self.table = QTableWidget(0, 9)
+        self.table.setProperty("dataColumns", [0, 2, 3, 5])
         self.table.setHorizontalHeaderLabels(
             ["运行", "状态", "项目", "科学情景", "网格", "数据库",
              "模拟时间", "场数据", "收藏"])
@@ -220,6 +239,7 @@ class ResultsExplorer(QWidget):
         header_view.setSectionResizeMode(3, QHeaderView.Stretch)
         for column in (1, 2, 4, 5, 6, 7, 8):
             header_view.setSectionResizeMode(column, QHeaderView.ResizeToContents)
+        self.created_column = add_created_column(self.table, 2)
         layout.addWidget(self.table, 1)
 
 
@@ -406,6 +426,19 @@ class ResultsExplorer(QWidget):
             search=self.search.text().strip() or None,
             limit=800,
         )
+        scope = self.scope.currentData()
+        def gem(row):
+            return row["solver"] in ("PETSc + MPI + GEMS3K","PETSc + MPI + PhreeqcRM HT")
+        if scope in ("gem-history","gem-short"):
+            rows = [r for r in rows if gem(r) and r["purpose"]==scope.removeprefix("gem-")]
+        elif scope=="gem-flows":
+            order = ("low","short","high")
+            from ..core.brothers import SAMPLES
+            sample = self.context.catalog.scalar("SELECT sample_id FROM runs WHERE id=?",(SAMPLES["55R"][1],))
+            rows = [r for r in rows if gem(r) and r["sample_id"]==sample and r["purpose"] in order]
+            rows.sort(key=lambda r:order.index(r["purpose"]))
+        elif scope=="overview":
+            rows = [r for r in rows if not gem(r) or r["purpose"]=="history"]
         if self.only_favorites.isChecked():
             rows = [row for row in rows if row["favorite"]]
         self._current_rows = list(rows)
@@ -424,6 +457,9 @@ class ResultsExplorer(QWidget):
             self.table.setItem(index, 1, _status_item(str(row["status"])))
             self.table.setItem(index, 2, QTableWidgetItem(self._project_name(row["project_id"])))
             scenario = self._scenario_name(row["scenario_id"])
+            if gem(row):
+                scenario = {"short":"四天 · 中档","low":"四天 · 低流量","high":"四天 · 高流量",
+                            "history":"模型阶段"}.get(row["purpose"],scenario)
             self.table.setItem(index, 3, QTableWidgetItem(scenario or "—"))
             self.table.setItem(index, 4, QTableWidgetItem(str(row["grid"] or "—")))
             db, evidence = ((self._database_name(row["database_id"]),row["database_sha256"] or "文件指纹待核")
@@ -438,6 +474,7 @@ class ResultsExplorer(QWidget):
                 fields.setToolTip(_field_note(row))
             self.table.setItem(index, 7, fields)
             self.table.setItem(index, 8, QTableWidgetItem("★" if row["favorite"] else ""))
+            self.table.setItem(index, self.created_column, CreatedItem(row["created"]))
         self.table.setSortingEnabled(True)
         selection = self.table.selectionModel()
         for index in range(self.table.rowCount()):
@@ -535,9 +572,11 @@ class ResultsExplorer(QWidget):
         layout.addWidget(text)
         table = QTableWidget(0, 4)
         table.setHorizontalHeaderLabels(["运行", "状态", "类别", "错误"])
+        table.setProperty("dataColumns", [0])
         table.verticalHeader().setVisible(False)
         table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        created_column = add_created_column(table, 2)
         table.setEditTriggers(QTableWidget.NoEditTriggers)
         for category, rows in summary["groups"].items():
             for row in rows:
@@ -549,6 +588,9 @@ class ResultsExplorer(QWidget):
                 table.setItem(index, 1, QTableWidgetItem(row["status"]))
                 table.setItem(index, 2, QTableWidgetItem(category))
                 table.setItem(index, 3, QTableWidgetItem((row.get("error") or "")[:300]))
+                table.setItem(index, created_column, CreatedItem(row["created"]))
+        table.horizontalHeader().setSortIndicator(-1, Qt.AscendingOrder)
+        table.setSortingEnabled(True)
         layout.addWidget(table, 1)
         open_button = QPushButton("打开所选运行")
         close_button = QPushButton("关闭")
@@ -645,10 +687,10 @@ class ResultsExplorer(QWidget):
 
     def _compare_3d(self) -> None:
         ids = self.selected_run_ids()
-        if len(ids) < 2:
-            self.context.notify("请选择两条运行进行三维比较")
+        if len(ids) not in (1, 2):
+            self.context.notify("请选一条或两条计算")
             return
-        self.context.open_tab("compare3d", {"runs": ids[:2]})
+        self.context.open_tab("compare3d", {"runs": ids})
 
     def _toggle_favorite(self) -> None:
         for run_id in self.selected_run_ids():
@@ -753,7 +795,29 @@ class RunDetailPage(QWidget):
         self.fields_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.fields_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.fields_table.doubleClicked.connect(self._open_field_3d)
+        self.fields_table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         fields_layout.addWidget(self.fields_table, 1)
+        self.compare_fields = QPushButton("三维比较所选场…")
+        self.compare_fields.clicked.connect(self._compare_fields)
+        fields_layout.addWidget(self.compare_fields, 0, Qt.AlignLeft)
+        self.cells_button = QPushButton("查看所选阶段逐格值…")
+        self.face_button = QPushButton("查看面流量…")
+        self.face_button.clicked.connect(self._face_rates)
+        self.grid_csv_button = QPushButton("导出所选阶段全网格 CSV…")
+        field_actions = QHBoxLayout()
+        for button in (self.cells_button,self.face_button,self.grid_csv_button):
+            field_actions.addWidget(button)
+        field_actions.addStretch(1)
+        from .snapshot_dialog import delete_field,snapshots
+        self.snapshot_button=QPushButton("场快照…")
+        self.snapshot_button.clicked.connect(lambda: snapshots(self,self.run_id))
+        self.delete_field_button=QPushButton("删除场…")
+        self.delete_field_button.clicked.connect(lambda: delete_field(self))
+        field_actions.addWidget(self.snapshot_button)
+        field_actions.addWidget(self.delete_field_button)
+        fields_layout.addLayout(field_actions)
+        self.cells_button.clicked.connect(lambda: self._stage_cells(False))
+        self.grid_csv_button.clicked.connect(lambda: self._stage_cells(True))
         self.tabs.addTab(fields_widget, "场数据")
 
         variables_widget = QWidget()
@@ -805,6 +869,9 @@ class RunDetailPage(QWidget):
 
         logs_widget = QWidget()
         logs_layout = QVBoxLayout(logs_widget)
+        self.refresh_logs = QPushButton("刷新日志")
+        self.refresh_logs.clicked.connect(lambda: self._load_logs(self.context.catalog.get_run(self.run_id)))
+        logs_layout.addWidget(self.refresh_logs, 0, Qt.AlignLeft)
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(4000)
@@ -913,7 +980,9 @@ class RunDetailPage(QWidget):
             self.error_banner.setVisible(True)
         else:
             self.error_banner.setVisible(False)
-        grid = f"{run['grid']}³" if run["grid"] else "—"
+        grid = str(run["grid"] or "—")
+        if grid.isdigit():
+            grid += "³"
         metadata = json.loads(run["meta_json"] or "{}")
         study = metadata.get("all_phase_study")
         source = "原生研究队列" if study else "导入" if run["source"] == "imported" else "桌面调度"
@@ -1090,12 +1159,27 @@ class RunDetailPage(QWidget):
             if history:
                 meta += f"\n{history['sample']} · 冷读回 {len(history['endpoints'])} 段 · 未登记同尺度观测"
         self.meta.setText(meta)
+        is_gem = (params.get("dispatch") or {}).get("route") in ("gem-ct","rm-ht")
+        if is_gem:
+            history=dict(kind="gem-ct",catalog=self.context.catalog,id=self.run_id)
+            if not hasattr(self,"accepted_plot"):
+                from .accepted_history import AcceptedHistory
+                self.accepted_plot=AcceptedHistory(self.context,self.run_id)
+                self.tabs.insertTab(self.response_index+1,self.accepted_plot,"接受步曲线")
         supported = bool(history) or (metadata.get("campaign_role") in {"software_benchmark", "geohistory"}
                      and not metadata.get("publication"))
         self.tabs.setTabVisible(self.response_index, supported)
         if supported:
             self.responses.load(history or params["live"])
         fields = self.context.catalog.field_sets(self.run_id)
+        previous = self._selected_fields()
+        self.compare_fields.setEnabled(bool(fields))
+        self.snapshot_button.setVisible(is_gem)
+        self.delete_field_button.setVisible(is_gem)
+        self.delete_field_button.setEnabled(bool(fields))
+        for button in (self.cells_button,self.face_button,self.grid_csv_button):
+            button.setVisible(is_gem)
+            button.setEnabled(bool(fields))
         self.fields_table.setRowCount(0)
         for row in fields:
             index = self.fields_table.rowCount()
@@ -1111,6 +1195,11 @@ class RunDetailPage(QWidget):
             count = self.context.catalog.scalar(
                 "SELECT COUNT(*) FROM variables WHERE field_set_id=?", (row["id"],), 0)
             self.fields_table.setItem(index, 4, QTableWidgetItem(str(count)))
+        for i, field in enumerate(fields):
+            if field["id"] in previous:
+                from PySide6.QtCore import QItemSelectionModel
+                self.fields_table.selectionModel().select(self.fields_table.model().index(i, 0),
+                    QItemSelectionModel.Select | QItemSelectionModel.Rows)
         if fields and not self.fields_table.selectedItems():
             self.fields_table.selectRow(0)
 
@@ -1124,8 +1213,7 @@ class RunDetailPage(QWidget):
             self.stages_table.setItem(index, 2, QTableWidgetItem(
                 f"{row['temperature_C']:.1f}" if row["temperature_C"] is not None else "—"))
             duration = row["duration_s"]
-            self.stages_table.setItem(index, 3, QTableWidgetItem(
-                f"{float(duration) / 31557600:.0f} yr" if duration else "—"))
+            self.stages_table.setItem(index, 3, _StudyTimeItem(duration))
 
         checkpoints = self.context.catalog.checkpoints(self.run_id)
         children = self.context.compute.children(self.run_id)
@@ -1170,7 +1258,14 @@ class RunDetailPage(QWidget):
         self.context.changed()
 
     def _load_logs(self, run) -> None:
+        from ..core.gem_queue import SOLVER
         candidates: list[Path] = []
+        lines: list[str] = []
+        if run["solver"] in (SOLVER,"PETSc + MPI + PhreeqcRM HT") and run["output_dir"]:
+            folder = Path(run["output_dir"])
+            candidates.extend((folder / "ledger.jsonl", folder / "worker.log"))
+            lines.extend(("先核对接受与试算事件。求解器警告可能已由同一步内的重试恢复。",
+                          f"工单目录  {folder}", "MPI 日志见 logs/*.log.gz。新归档按试算合并已识别的重复提示，次数含首次。"))
         for base in (run["manifest_path"], run["output_dir"]):
             if not base:
                 continue
@@ -1178,19 +1273,47 @@ class RunDetailPage(QWidget):
             log_dir = root.parent / "logs" if root.is_file() else root / "logs"
             if log_dir.is_dir():
                 candidates.extend(sorted(log_dir.glob("*.log")))
-        lines: list[str] = []
-        for path in candidates[:4]:
+        shown = 0
+        for path in dict.fromkeys(candidates):
+            if shown == 4:
+                break
             try:
-                text = path.read_text(encoding="utf-8", errors="replace").splitlines()
+                with path.open('rb') as stream:
+                    size = stream.seek(0, 2)
+                    offset = max(0, size - 262144)
+                    stream.seek(offset)
+                    raw = stream.read(size - offset)
             except OSError:
                 continue
-            lines.append(f"===== {path.name}（尾部 {min(len(text), 300)} 行）=====")
-            lines.extend(text[-300:])
-        self.log_view.setPlainText("\n".join(lines) if lines
-                                   else "此运行未提供日志文件；桌面任务日志见底部任务管理器。")
+            if offset:
+                raw = raw.partition(b'\n')[2] or raw
+            count = 12 if path.name == "ledger.jsonl" else 300
+            tail = raw.decode("utf-8", errors="replace").splitlines()[-count:]
+            suffix = " · 仅读取末尾 256 KiB" if offset else ""
+            lines.append(f"===== {path.name}（尾部 {len(tail)} 行{suffix}）=====")
+            if run["solver"] in (SOLVER,"PETSc + MPI + PhreeqcRM HT") and path.name == "ledger.jsonl":
+                names = {"ACCEPTED": "接受", "REJECTED": "拒步", "TRIAL": "试算", "RECOVERED": "恢复"}
+                for entry in tail:
+                    try:
+                        item = json.loads(entry)
+                        if not isinstance(item, dict) or item.get("task") != self.run_id:
+                            raise ValueError("wrong task")
+                        status = names.get(item["event"], item["event"])
+                        trial = f"  试至 {item['trial_s']} s" if "trial_s" in item else ""
+                        lines.append(f"{item['at']}  {status}  已接受 {item['accepted_s']} s{trial}  "
+                                     f"{item.get('checkpoint') or '—'}  {item.get('error', '')}")
+                    except (ValueError, TypeError, KeyError):
+                        lines.append(entry)
+            else:
+                lines.extend(tail)
+            shown += 1
+        if not shown:
+            lines.append("尚无可读日志。桌面任务日志见底部任务管理器。")
+        self.log_view.setPlainText("\n".join(lines))
 
     def _show_variables(self) -> None:
         rows = self.fields_table.selectionModel().selectedRows()
+        self.delete_field_button.setEnabled(len(rows) == 1)
         current = self.fields_table.currentRow()
         field_set_id = ""
         if rows:
@@ -1201,6 +1324,9 @@ class RunDetailPage(QWidget):
             field_set_id = str(item.data(Qt.UserRole)) if item else ""
         if not field_set_id:
             return
+        field=self.context.catalog.get_field_set(field_set_id)
+        if field:
+            self.face_button.setEnabled(not json.loads(field['meta_json'] or '{}').get('snapshot'))
         self.context.set_field_set(field_set_id)
         variables = self.context.catalog.variables(field_set_id)
         self.variables_table.setRowCount(0)
@@ -1237,6 +1363,50 @@ class RunDetailPage(QWidget):
             item = self.fields_table.item(0, 0)
             return str(item.data(Qt.UserRole)) if item else ""
         return ""
+
+    def _face_rates(self):
+        from ..core.gem_fields import registered
+        from .face_rates import FaceRates
+        from PySide6.QtWidgets import QMessageBox
+        try:
+            cp,row,_=registered(self.context.catalog,self.run_id,self._selected_field_set())
+            dialog=FaceRates(cp,row['stage'],self)
+            dialog.open()
+        except (ValueError,KeyError,TypeError,OSError) as exc:
+            QMessageBox.warning(self,'无法打开面流量',str(exc))
+
+    def _stage_cells(self, export):
+        from PySide6.QtWidgets import QMessageBox, QFileDialog
+        from ..core.gem_fields import registered, grid_csv
+        from .cell_fields import CellFields,snapshot_cells
+        from zipfile import BadZipFile
+        field = self._selected_field_set()
+        try:
+            cp,row,meta = registered(self.context.catalog,self.run_id,field)
+            if export:
+                name = self.run_id+"-"+row["stage"]+".csv"
+                path,_ = QFileDialog.getSaveFileName(self,"导出所选阶段全网格",name,"CSV (*.csv)")
+                if path:
+                    count = grid_csv(self.context.catalog,self.run_id,field,path)
+                    self.context.notify(f"已导出 {row['stage']} 的 {count} 格数据 · {path}")
+                return
+            saved=snapshot_cells(row,meta) if meta.get('snapshot') else None
+            CellFields(cp,row["stage"],self,saved=saved).exec()
+        except (ValueError,TypeError,KeyError,OSError,EOFError,BadZipFile,RuntimeError) as exc:
+            QMessageBox.warning(self,"无法读取所选阶段",str(exc))
+
+    def _selected_fields(self):
+        rows = sorted(r.row() for r in self.fields_table.selectionModel().selectedRows())
+        return [self.fields_table.item(i, 0).data(Qt.UserRole) for i in rows
+                if self.fields_table.item(i, 0)]
+
+    def _compare_fields(self):
+        fields = self._selected_fields()
+        if len(fields) > 2:
+            self.context.notify("请最多选择两个场")
+            return
+        self.context.open_tab("compare3d", {"runs": [self.run_id],
+            "field_a": fields[0] if fields else "", "field_b": fields[1] if len(fields) > 1 else ""})
 
     def _open_field_3d(self) -> None:
         field_set_id = self._selected_field_set()

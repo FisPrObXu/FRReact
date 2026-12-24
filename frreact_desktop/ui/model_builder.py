@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDoubleSpinBox,
     QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
     QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem,
-    QTabWidget, QVBoxLayout, QWidget,
+    QScrollArea, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from ..core.object_model import utc_now
@@ -19,6 +19,9 @@ from ..core.authoring import KINDS, derive, detach, inlet_area, kind, phase_name
 from .authoring import (Numbers, ParameterCopy, SolutionEditor, cell, combo, numeric,
                         read_schedule, show_schedule, text)
 from .geological_model import GeologicalModel
+from .engine_settings import EngineSettings
+from .modeling_decisions import ModelingDecisionPanel
+from ..core.chemistry import PHREEQC, GEMS, review
 from ..core.project_service import research_model_spec
 from ..core.model_copy import (TEMPLATE_KINDS, apply_template_payload, merge_revision_meta,
                                overwrite_revision, revision_conflict, template_payload)
@@ -50,13 +53,15 @@ class _SpecCommand(QUndoCommand):
 class ModelBuilderPage(QWidget):
     def __init__(self, context, parent: QWidget | None = None, *,
                  project_id: str = "", revision_id: str = "",
-                 read_only: bool = False, blank_draft: bool = False):
+                 read_only: bool = False, blank_draft: bool = False,
+                 workspace_root=None):
         super().__init__(parent)
         self.context = context
         self.fixed_project_id = str(project_id or "")
         self.requested_revision_id = str(revision_id or "")
         self.read_only = bool(read_only)
         self.blank_draft = bool(blank_draft)
+        self._workspace_root = workspace_root
         self.window_identity = ""
         self.pending_template_source: dict | None = None
         self._loaded_revision_id = ""
@@ -98,12 +103,9 @@ class ModelBuilderPage(QWidget):
             "QPushButton{background:#2f855a;color:white;padding:5px 10px;border-radius:4px;}")
         self.copy_params = QPushButton("复制模型参数…")
         self.copy_params.clicked.connect(self._copy_params)
-        header.addWidget(self.copy_params)
         self.design_button = QPushButton("实验设计器")
         self.design_button.clicked.connect(self._design)
         header.addWidget(self.design_button)
-        header.addWidget(self.diff_button)
-        header.addWidget(self.load_template_button)
         header.addWidget(self.new_revision_button)
         self.validate_button = QPushButton("校验模型")
         header.addWidget(self.validate_button)
@@ -117,6 +119,9 @@ class ModelBuilderPage(QWidget):
         self.geological = GeologicalModel()
         self.geological.hide()
         layout.addWidget(self.geological, 1)
+        from .rm_ht_view import FrozenHistory
+        self.hydrothermal=FrozenHistory()
+        layout.addWidget(self.hydrothermal,1)
         self.tabs = QTabWidget()
         layout.addWidget(self.tabs, 1)
         self._build_materials_tab()
@@ -124,6 +129,17 @@ class ModelBuilderPage(QWidget):
         self._build_fluids_tab()
         self._build_grid_tab()
         self._build_reservoir_tab()
+        self.chemistry = EngineSettings()
+        self.tabs.insertTab(0, self.chemistry, "计算体系")
+        self.tabs.setCurrentWidget(self.chemistry)
+        self.chemistry.changed.connect(self._engine_changed)
+        self.chemistry.generate.clicked.connect(self._generate_native)
+        self.decisions_panel = ModelingDecisionPanel(workspace_root=self._workspace_root)
+        self.decisions_panel.preview_input = self._preview_input
+        self.tabs.insertTab(1, self.decisions_panel, "建模决策")
+        self.decisions_panel.draftRequested.connect(self._decision_draft)
+        self.decisions_panel.engineRequested.connect(self._decision_engine_requested)
+        self.tabs.currentChanged.connect(self._review_chemistry)
         self.frozen_settings = QPlainTextEdit()
         self.frozen_settings.setReadOnly(True)
         self.native_tab = self.tabs.addTab(self.frozen_settings, "原生执行设置")
@@ -139,6 +155,9 @@ class ModelBuilderPage(QWidget):
         self.notes = QLineEdit()
         self.notes.setPlaceholderText("说明 / 科学目的")
         footer.addWidget(self.notes, 1)
+        footer.addWidget(self.copy_params)
+        footer.addWidget(self.diff_button)
+        footer.addWidget(self.load_template_button)
         layout.addWidget(self.footer)
 
         self.project_combo.currentIndexChanged.connect(self._load_revision_list)
@@ -193,6 +212,10 @@ class ModelBuilderPage(QWidget):
         self.rules_button = QPushButton("分区反应权限…")
         self.rules_button.clicked.connect(self._edit_rules)
         actions.addWidget(self.rules_button)
+        from .gem_grid_review import open_review
+        self.grid_review_button = QPushButton("网格加密预检…")
+        self.grid_review_button.clicked.connect(lambda: open_review(self))
+        actions.addWidget(self.grid_review_button)
         layout.addLayout(actions)
         self.tabs.addTab(widget, "CT 与材料类别")
 
@@ -221,6 +244,10 @@ class ModelBuilderPage(QWidget):
         choose_phase = QPushButton("选择数据库相…")
         choose_phase.clicked.connect(self._choose_phase)
         buttons.addWidget(choose_phase)
+        from .gem_phase_review import open_review
+        self.phase_review_button = QPushButton("逐相审查…")
+        self.phase_review_button.clicked.connect(lambda: open_review(self))
+        buttons.addWidget(self.phase_review_button)
         buttons.addStretch(1)
         layout.addLayout(buttons)
         self.tabs.addTab(widget, "岩石与矿物")
@@ -240,11 +267,18 @@ class ModelBuilderPage(QWidget):
         initial.clicked.connect(self._use_initial)
         tools.addWidget(initial)
         layout.addLayout(tools)
-        self.stage_table = QTableWidget(0, 5)
+        self.stage_table = QTableWidget(0, 7)
         self.stage_table.setHorizontalHeaderLabels(
-            ["边界配方", "温度 °C", "历时", "输运步数", "历时单位"])
+            ["边界配方", "规定温度 °C", "历时", "输运步数", "历时单位", "绝压 MPa", "入口流量 m³/s"])
+        self.stage_table.horizontalHeaderItem(1).setToolTip(
+            "进液与反应区共用本段规定温度，不求解能量方程。初始水在初始条件页单独设置。")
         self.stage_table.horizontalHeader().moveSection(4, 3)
-        for j in (1, 2, 3):
+        self.stage_table.horizontalHeader().moveSection(5, 2)
+        self.stage_table.horizontalHeaderItem(5).setToolTip(
+            "阶段反应参考绝压，留空继承初始绝压。入口驱动压差在边界页设置。")
+        self.stage_table.horizontalHeaderItem(6).setToolTip(
+            "地史阶段流量，留空继承边界页流量。四日方法对照按工单流量供液。")
+        for j in (1, 2, 3, 5, 6):
             self.stage_table.setItemDelegateForColumn(j, Numbers(self.stage_table))
         self.stage_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.stage_table.verticalHeader().setVisible(False)
@@ -261,7 +295,13 @@ class ModelBuilderPage(QWidget):
             button.clicked.connect(lambda _, offset=delta: self._move_stage(offset))
             buttons.addWidget(button)
         buttons.addStretch(1)
+        self.stage_build_button = QPushButton("生成缺少的温压点")
+        self.stage_build_button.clicked.connect(self._build_stage_points)
+        buttons.addWidget(self.stage_build_button)
         layout.addLayout(buttons)
+        self.stage_hint = QLabel()
+        self.stage_hint.setWordWrap(True)
+        layout.addWidget(self.stage_hint)
         self.tabs.addTab(widget, "流体与温度历史")
 
     def _build_grid_tab(self) -> None:
@@ -342,17 +382,121 @@ class ModelBuilderPage(QWidget):
         form.addRow("动力学模式", self.kinetics_mode)
         form.addRow("速率律", self.rate_law)
         form.addRow("热力学数据库", self.database_combo)
-        self.tabs.addTab(widget, "储层、热力学与反馈")
+        viewport = QScrollArea()
+        viewport.setWidgetResizable(True)
+        viewport.setFrameShape(QScrollArea.NoFrame)
+        viewport.setWidget(widget)
+        self.tabs.addTab(viewport, "储层、热力学与反馈")
         for editor in (self.inlet_flow, self.pressure_drop, self.temperature, self.pressure,
                        self.porosity, self.pore_volume, self.permeability):
             numeric(editor)
         self._reload_databases()
 
+    def _generate_native(self):
+        from .engine_settings import NativeDesign
+        from .gem_source_picker import GemSourcePicker
+        from ..core.brothers import from_ct, regenerate
+        from ..core.gem_preflight import verified_ct_source
+        from ..core.gem_source_registry import capability, supports
+        try:
+            plan = self.spec.get('gem_ct')
+            from ..core.authoring import ct_grid_issue
+            grid = dict(self.spec.get("grid") or {})
+            for key in ("nx", "ny", "nz"):
+                widget = getattr(self, key, None)
+                if widget is not None:
+                    grid[key] = widget.value()
+            issue = ct_grid_issue((self.spec.get("ct_source") or {}).get("native_shape_zyx"), grid)
+            picker = GemSourcePicker(self, plan=plan, recipes=self.solutions if plan else None,
+                                     ct_issue=issue)
+            if picker.exec() != QDialog.Accepted:
+                return
+            selected = picker.source_ref
+            if (not isinstance(selected, dict) or not selected.get('path')
+                    or not selected.get('sha256')
+                    or not picker.source_template_sha256
+                    or picker.source.currentData() == 'gems:mines'):
+                raise ValueError("请选择已核验且可生成的数据源")
+            before = self._collect_spec()
+            fresh = not before.get('gem_ct')
+            draft = (from_ct(before, self.context.catalog, self.project_combo.currentData(),
+                             draft_only=True, source=dict(selected)) if fresh else before)
+            resolved = verified_ct_source(draft['gem_ct'])
+            bound = draft['gem_ct'].get('inputs', {}).get('source') or {}
+            if (bound.get('sha256') != picker.source_template_sha256
+                    or Path(selected['path']).resolve() != Path(
+                        resolved['path'] if isinstance(resolved, dict) else resolved).resolve()):
+                raise ValueError("当前模型的标准态模板与所选数据库不符。请从 CT 新建修订并重新绑定化学项。")
+            if isinstance(resolved, dict):
+                for key in ('source_id', 'source_name', 'branch', 'fingerprint'):
+                    if selected.get(key) != resolved.get(key):
+                        raise ValueError("所选数据源的来源分支或原生指纹与当前模型不符")
+                if selected.get('capabilities') != resolved.get('capabilities'):
+                    raise ValueError("所选数据源的能力登记与当前模型不一致")
+                if not supports(resolved['capabilities'], 'ct_projection') or \
+                        capability(resolved['capabilities'], 'ct_projection').get('compiler') != 'standard_state+gem_design':
+                    raise ValueError("所选数据源未登记 CT 投影编译能力")
+            dialog = NativeDesign(draft, fresh, self)
+            if dialog.exec() != QDialog.Accepted:
+                return
+            verified_ct_source(draft['gem_ct'])
+            if getattr(dialog, 'redox', None) is not None and dialog.redox.isChecked():
+                from ..core import brothers
+                from geochemistry.v250.gem_system import fingerprint
+                selected_draft = dialog.generation_spec()
+                directory = brothers.ROOT/'systems'/fingerprint(['finite-redox',selected_draft])
+                draft = brothers.finite_redox_draft(selected_draft, directory)
+                dialog = NativeDesign(draft, False, self)
+                if dialog.exec() != QDialog.Accepted:
+                    return
+            after = regenerate(dialog.generation_spec(), *dialog.choices(), dialog.activity.currentData(),
+                               self.chemistry.mode.currentData(), numerics=dialog.numerics.currentData())
+            self.undo_stack.push(_SpecCommand(self, before, after, "生成 GEMS3K 体系"))
+            self.validate()
+        except (ValueError, TypeError, RuntimeError, KeyError, OSError, IndexError) as exc:
+            QMessageBox.warning(self, "无法生成体系", str(exc))
+
+    def _engine_changed(self):
+        editable = not self.read_only and not self.spec.get("frozen_native")
+        for widget in (self.chemistry.selector, self.chemistry.transport, self.chemistry.pick,
+                       self.chemistry.mode, self.chemistry.generate):
+            widget.setEnabled(bool(editable))
+        self.chemistry.source.setReadOnly(not editable)
+        if not editable:
+            self.chemistry.mapping.setEnabled(False)
+        legacy = self.chemistry.selector.currentText() == PHREEQC
+        self.phase_review_button.setVisible(not legacy)
+        self.grid_review_button.setVisible(not legacy and bool(self.spec.get("ct_source")))
+        self.stage_table.setColumnHidden(5, legacy)
+        finite = not legacy and bool((self.spec.get("gem_ct") or {}).get("table", {}).get("balance_basis"))
+        self.stage_table.setColumnHidden(6, not finite)
+        self.stage_hint.setVisible(finite)
+        self.stage_build_button.setVisible(finite)
+        if finite and not self._loading:
+            self._show_stage_status(self._collect_spec())
+        self.gas_enabled.setEnabled(bool(editable and legacy))
+        self.gas_enabled.setText("启用气相" if legacy else "独立气相由 DCH 指定")
+        self.gas_co2_pa.setEnabled(bool(editable and legacy and self.gas_enabled.isChecked()))
+        self.database_combo.setEnabled(bool(editable and legacy))
+        self.database_combo.setToolTip("" if legacy else "请在化学引擎页选择独立体系")
+        self.validation.hide()
+        self._review_chemistry()
+
+    def _review_chemistry(self, *_):
+        if (not self._loading and self.tabs.currentWidget() is self.chemistry
+                and self.chemistry.selector.currentText() == GEMS):
+            draft = self._collect_spec()
+            self.chemistry.binding = draft["gem_system"]
+            self.chemistry.show_system(draft)
+
     def _reload_databases(self) -> None:
         current = self.database_combo.currentData()
         self.database_combo.clear()
         self.database_combo.addItem("（未选择）", "")
+        from ..core.databases import requires_ht_adapter
         for row in self.context.catalog.list_databases():
+            if requires_ht_adapter(row["id"]):
+                continue
             self.database_combo.addItem(f"{row['title'] or row['name']}", row["id"])
         if current:
             index = self.database_combo.findData(current)
@@ -400,6 +544,7 @@ class ModelBuilderPage(QWidget):
         self._load_revision()
 
     def _load_revision(self) -> None:
+        self.hydrothermal.hide()
         revision_id = self.revision_combo.currentData()
         self._geo_run = None
         self.geological.reset()
@@ -429,6 +574,15 @@ class ModelBuilderPage(QWidget):
             "SELECT * FROM runs WHERE model_revision_id=? AND json_extract(meta_json,'$.campaign_role')='geohistory'",
             (revision_id,))
         self.design_button.show()
+        if spec and spec.get("rm_ht"):
+            self.spec=spec
+            self._geo_run={'model_revision_id':revision_id}
+            self.heading.setText("PhreeqcRM HT")
+            for widget in (self.tabs,self.footer,self.copy_params,self.new_revision_button,
+                           self.load_template_button,self.validate_button,self.diff_button):
+                widget.hide()
+            self.hydrothermal.load(self.context.catalog,revision_id,spec)
+            return
         if rows:
             self.copy_params.hide()
             self._geo_run = rows[0]
@@ -443,7 +597,13 @@ class ModelBuilderPage(QWidget):
             self._read_geology()
             return
         from ..core.authoring import bind_legacy_ct
-        self._apply_spec(bind_legacy_ct(self.context.catalog, revision_id, spec or research_model_spec()))
+        spec=bind_legacy_ct(self.context.catalog,revision_id,spec or research_model_spec())
+        if (not self.read_only and spec.get("ct_source") and "chemistry_engine" not in spec
+                and not any(spec.get(k) for k in ("materials","database_id","minerals","stages","frozen_native"))
+                and not (spec.get("fluid") or {}).get("composition")):
+            self.tabs.setCurrentWidget(self.chemistry)
+            spec=dict(spec,chemistry_engine=PHREEQC,transport_backend="PETSc")
+        self._apply_spec(spec)
         self._show_native_study(str(revision_id))
         self.mark_clean()
 
@@ -502,6 +662,9 @@ class ModelBuilderPage(QWidget):
         self.ct_summary.setText(
             f"ROI {ct.get('roi_id', '—')} · 原生 ZYX {ct.get('native_shape_zyx', '—')}"
             if ct else "")
+        self.ct_summary.setToolTip(
+            f"样品 {ct.get('sample_id','—')}\n数据集 {ct.get('field_set_id','—')}\n"
+            f"结构包 SHA-256 {ct.get('archive_sha256','—')}" if ct else "")
         saved = {str(row["label"]):row for row in spec.get("materials", [])}
         self.material_table.setRowCount(0)
         for label in sorted(set(counts)|set(saved), key=int):
@@ -600,7 +763,9 @@ class ModelBuilderPage(QWidget):
                 permission.addItem(label,code)
             permission.setCurrentIndex(max(0,permission.findData(mineral.get("permission",""))))
             permission.currentIndexChanged.connect(self.validation.hide)
+            permission.currentIndexChanged.connect(self.decisions_panel.clear_preview)
             zone.currentIndexChanged.connect(self.validation.hide)
+            zone.currentIndexChanged.connect(self.decisions_panel.clear_preview)
             self.mineral_table.setCellWidget(index,5,permission)
         try:
             self.solutions = recipes(spec)
@@ -612,6 +777,14 @@ class ModelBuilderPage(QWidget):
         self.recipe_selector.clear()
         self.recipe_selector.addItems(list(self.solutions))
         show_schedule(self.stage_table, spec | {"solutions": self.solutions}, self._stages_edited)
+        for i, stage in enumerate(spec.get("stages", [])):
+            pressure = stage.get("pressure_Pa")
+            item = cell(pressure / 1e6 if type(pressure) in (float, int) else None)
+            item.setToolTip(self.stage_table.horizontalHeaderItem(5).toolTip())
+            self.stage_table.setItem(i, 5, item)
+            flow = cell(stage.get("inlet_flow_m3_s"))
+            flow.setToolTip(self.stage_table.horizontalHeaderItem(6).toolTip())
+            self.stage_table.setItem(i, 6, flow)
         grid = spec.get("grid") or {}
         self.nx.setValue(int(grid.get("nx") or 0))
         self.ny.setValue(int(grid.get("ny") or 0))
@@ -651,6 +824,7 @@ class ModelBuilderPage(QWidget):
         self.feedback.setCurrentIndex(max(0, index))
         index = self.database_combo.findData(spec.get("database_id") or "")
         self.database_combo.setCurrentIndex(max(0, index))
+        self.chemistry.load(spec)
         frozen = spec.get("frozen_native")
         self.tabs.setTabVisible(self.native_tab, bool(frozen))
         if frozen:
@@ -697,15 +871,57 @@ class ModelBuilderPage(QWidget):
         self.gas_co2_pa.setEnabled(self.gas_enabled.isChecked())
         self._show_flux()
         self._refresh_inventory()
+        self._engine_changed()
         if self.read_only or frozen:
             for widget_type in (QComboBox, QSpinBox, QDoubleSpinBox, QCheckBox, QPushButton):
                 for editor in self.tabs.findChildren(widget_type):
                     editor.setEnabled(False)
             for editor in self.tabs.findChildren(QLineEdit):
                 editor.setReadOnly(True)
+        try:
+            self.decisions_panel.load_spec(
+                self.spec, revision_id=self._loaded_revision_id,
+                title=self.model_name.text().strip() or str(spec.get("name", "")),
+                notes=self.notes.text().strip(),
+                read_only=bool(self.read_only or frozen))
+        except (ValueError, TypeError, KeyError, OSError, RuntimeError) as exc:
+            self.validation.setText(f"建模决策面板载入失败：{exc}")
+            self.validation.show()
         if self._solution_error:
             self.validation.setText(self._solution_error)
             self.validation.show()
+
+    def _decision_draft(self, draft, text: str = "") -> None:
+        if self.read_only or self.spec.get("frozen_native") or self._loading:
+            return
+        if not isinstance(draft, dict):
+            return
+        before = self._collect_spec()
+        if before == draft:
+            self.spec = copy.deepcopy(draft)
+            return
+        self.undo_stack.push(_SpecCommand(self, before, draft, text or "建模决策"))
+        self.validation.hide()
+
+    def _decision_engine_requested(self, engine: str) -> None:
+        if self.read_only or self.spec.get("frozen_native") or self._loading:
+            return
+        if engine not in (PHREEQC, GEMS):
+            return
+        if self.chemistry.selector.currentText() == engine:
+            return
+        before = self._collect_spec()
+        index = self.chemistry.selector.findText(engine)
+        if index < 0:
+            return
+        self.chemistry.selector.blockSignals(True)
+        self.chemistry.selector.setCurrentIndex(index)
+        self.chemistry.selector.blockSignals(False)
+        self.chemistry.refresh()
+        after = self._collect_spec()
+        if after != before:
+            self.undo_stack.push(_SpecCommand(self, before, after, f"切换化学引擎 → {engine}"))
+            self.validation.hide()
 
     def _collect_spec(self) -> dict:
         from math import isfinite
@@ -774,10 +990,27 @@ class ModelBuilderPage(QWidget):
                 "permission": permission.currentData() if permission else "",
             })
             alias = text(self.mineral_table, row, 6)
-            if alias and alias != name.text().strip():
+            if alias and (alias != name.text().strip() or spec.get("gem_ct")):
                 minerals[-1]["database_phase"] = alias
         spec["minerals"] = minerals
         spec["stages"] = read_schedule(self.stage_table)
+        if self.chemistry.selector.currentText() == GEMS:
+            for i, stage in enumerate(spec["stages"]):
+                if (spec.get("gem_ct") or {}).get("table", {}).get("balance_basis"):
+                    flow = text(self.stage_table, i, 6)
+                    if flow:
+                        stage["inlet_flow_m3_s"] = number(flow)
+                    else:
+                        stage.pop("inlet_flow_m3_s", None)
+                value = text(self.stage_table, i, 5)
+                if not value:
+                    stage.pop("pressure_Pa", None)
+                    continue
+                # Avoid a round-trip through MPa changing an existing point key.
+                old = stage.get("pressure_Pa")
+                pressure = number(value)
+                if type(old) not in (float, int) or old / 1e6 != pressure:
+                    stage["pressure_Pa"] = pressure * 1e6 if pressure is not None else None
         spec["solutions"] = copy.deepcopy(self.solutions)
         spec["grid"] = {"nx": self.nx.value(), "ny": self.ny.value(), "nz": self.nz.value()}
         spec["boundary"] = {"inlet": self.inlet.currentText(), "outlet": self.outlet.currentText(),
@@ -807,6 +1040,7 @@ class ModelBuilderPage(QWidget):
         spec["pressure_Pa"] = number(self.pressure.text())
         spec["hydraulic_feedback"] = self.feedback.currentData()
         spec["database_id"] = self.database_combo.currentData() or ""
+        self.chemistry.apply(spec)
         resolve_stages(spec)
         if self._ct():
             if spec.get("apertures") and any(
@@ -814,8 +1048,21 @@ class ModelBuilderPage(QWidget):
                     for m in materials if m["label"] in spec["apertures"]["fractions"]):
                 spec.pop("apertures")
             detach(spec)
-            derive(spec)
+            if self.chemistry.original == self.chemistry.selector.currentText() == PHREEQC:
+                derive(spec)
         return spec
+
+    def _preview_input(self):
+        self._preview_draft = None
+        if not self.spec.get("gem_ct") or self.read_only or self.spec.get("frozen_native"):
+            return self.decisions_panel.spec
+        from ..core.gem_queue import validate
+        draft = self._collect_spec()
+        self._preview_draft = draft
+        # The adjacent tab may have edited permissions without regenerating.
+        # Never solve the previously loaded revision in that situation.
+        validate(draft)
+        return draft
 
     def _edit_rules(self):
         from .material_rules import MaterialRules
@@ -893,6 +1140,9 @@ class ModelBuilderPage(QWidget):
         if self._loading:
             return
         area = inlet_area(self.spec | {"boundary": {"inlet": self.inlet.currentText()}})
+        if self.spec.get("gem_ct") and self.inlet.currentText()=="x-":
+            # Preserve the projection's multiplication order for the frozen Q = qA binding.
+            area = self.spec["gem_ct"]["model"]["area_m2"]
         darcy = self.boundary_mode.currentData() == "darcy"
         self.flux.setEnabled(darcy)
         self.inlet_flow.setReadOnly(darcy or bool(self.spec.get("frozen_native")))
@@ -950,7 +1200,7 @@ class ModelBuilderPage(QWidget):
 
     def _show_fractions(self):
         i = max(0, self.material_table.currentRow())
-        self.tabs.setCurrentIndex(1)
+        self.tabs.setCurrentIndex(2)
         self.mineral_table.setCurrentCell(0, i + 8)
 
     def _refresh_inventory(self, *_):
@@ -969,7 +1219,7 @@ class ModelBuilderPage(QWidget):
                 for j in range(self.mineral_table.rowCount()):
                     item = self.mineral_table.item(j, 8 + i)
                     if item:
-                        if empty and not m["solid_mineral_fractions"]:
+                        if spec.get("gem_ct") or (empty and not m["solid_mineral_fractions"]):
                             item.setFlags(item.flags() & ~Qt.ItemIsEditable)
                         else:
                             item.setFlags(item.flags() | Qt.ItemIsEditable)
@@ -982,6 +1232,10 @@ class ModelBuilderPage(QWidget):
             if self._ct():
                 for i, m in enumerate(spec["minerals"]):
                     item = self.mineral_table.item(i, 2)
+                    if spec.get("chemistry_engine")==GEMS:
+                        if not self.read_only:
+                            item.setFlags(item.flags() | Qt.ItemIsEditable)
+                        continue
                     item.setFlags(item.flags() & ~Qt.ItemIsEditable)
                     amount = m["inventory_mol"]
                     item.setText("待核" if amount is None else f"{amount:.10g}")
@@ -1118,14 +1372,51 @@ class ModelBuilderPage(QWidget):
     def _minerals_edited(self, item: QTableWidgetItem) -> None:
         if self._loading:
             return
+        self.decisions_panel.clear_preview()
         self._refresh_inventory()
         self.validation.hide()
 
     def _stages_edited(self, item: QTableWidgetItem) -> None:
         if self._loading:
             return
+        self.decisions_panel.clear_preview()
         self._refresh_inventory()
+        if (self.spec.get("gem_ct") or {}).get("table", {}).get("balance_basis"):
+            draft = self._collect_spec()
+            self.decisions_panel.spec["stages"] = copy.deepcopy(draft["stages"])
+            self.decisions_panel._fill_preview_controls()
+            self.decisions_panel._fill_bcc()
+            self._show_stage_status(draft)
         self.validation.hide()
+
+    def _show_stage_status(self, draft):
+        from geochemistry.v250.gem_conditions import required_points
+        try:
+            points = required_points(draft)
+            missing = [f"{t:g} °C / {p/1e6:g} MPa" for key,(t,p) in points.items()
+                       if key not in draft["gem_ct"].get("points", {})]
+            note = ("待生成　" + "、".join(missing) if missing else
+                    "温压点已配置。预览和导出时核对来源与原生文件。")
+        except (ValueError, KeyError, TypeError, OverflowError) as exc:
+            missing = []
+            note = f"请修正阶段表　{exc}"
+        self.stage_hint.setText(note)
+        self.stage_build_button.setToolTip(note)
+        self.stage_build_button.setEnabled(bool(missing) and not self.read_only
+                                           and not self.spec.get("frozen_native"))
+
+    def _build_stage_points(self):
+        from ..core.modeling_workspace import build_stage_points
+        if not self.stage_build_button.isEnabled() or self.read_only or self.spec.get("frozen_native"):
+            return
+        try:
+            before = self._collect_spec()
+            draft = build_stage_points(before, self.decisions_panel.workspace.root)
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+            self.stage_hint.setText(f"温压点生成失败，原草稿已保留。请核对来源及配方　{exc}")
+            return
+        self.undo_stack.push(_SpecCommand(self, before, draft, "生成阶段温压点"))
+        self.stage_hint.setText("已生成并核对温压点。请重新预览并另存工作区项目。")
 
     def undo(self) -> None:
         self.undo_stack.undo()
@@ -1150,6 +1441,7 @@ class ModelBuilderPage(QWidget):
                     widget = table.cellWidget(row, column)
                     if isinstance(widget, QComboBox):
                         widget.setEnabled(False)
+        self.decisions_panel.set_read_only(True)
 
     def is_dirty(self) -> bool:
         return not self.undo_stack.isClean() or (not self._geo_run and not self.read_only
@@ -1160,6 +1452,8 @@ class ModelBuilderPage(QWidget):
         self._clean_spec = {} if self._geo_run else self._collect_spec()
 
     def validate(self) -> bool:
+        if self.spec.get('rm_ht'):
+            return True
         if self._geo_run is not None:
             return self._read_geology()
         self.validation.show()
@@ -1196,7 +1490,7 @@ class ModelBuilderPage(QWidget):
             return True
         spec = self._collect_spec()
         problems: list[str] = []
-        if spec.get("authoring_mode") == "ct-conditioned":
+        if spec.get("authoring_mode") == "ct-conditioned" and spec.get("chemistry_engine",PHREEQC)==PHREEQC:
             from ..core.model_inputs import review_model_inputs
 
             problems.extend(item.message for item in review_model_inputs(spec))
@@ -1206,6 +1500,36 @@ class ModelBuilderPage(QWidget):
             problems.append("至少需要一个流体阶段")
         if spec["grid"]["nx"] < 4 or spec["grid"]["ny"] < 4 or spec["grid"]["nz"] < 4:
             problems.append("网格分辨率过小")
+        if spec.get("chemistry_engine", PHREEQC) != PHREEQC:
+            from ..core import modeling_decisions as _md
+            _decisions = spec.get("modeling_decisions") or _md.default_decisions(spec)
+            try:
+                _issues = _md.check_modeling_issues(spec, _decisions)
+                if not _issues.get("ok"):
+                    problems.extend(
+                        f"建模决策：{x.get('message')}（{', '.join(str(i) for i in (x.get('items') or [])[:5])}）"
+                        for x in _issues.get("errors") or [])
+            except (ValueError, KeyError, TypeError, OSError) as exc:
+                problems.append("建模决策：" + str(exc))
+            try:
+                info = review(spec)["review"]
+                problems.extend(info["warnings"])
+            except (ValueError, KeyError, TypeError, OSError) as exc:
+                problems.append(str(exc))
+            if not problems:
+                try:
+                    self.chemistry.show_system(spec)
+                    from ..core.gem_queue import validate
+                    validate(spec)
+                except (ValueError, KeyError, TypeError, OSError) as exc:
+                    problems.append(str(exc))
+            if not problems:
+                self.validation.setText("校验通过 · GEMS3K 原生体系、CT 与分区权限一致")
+                self.validation.setStyleSheet("color:#2f855a;")
+                return True
+            self.validation.setText("待补全 · " + "；".join(dict.fromkeys(problems)))
+            self.validation.setStyleSheet("color:#895208;")
+            return False
         if not spec["database_id"]:
             problems.append("尚未选择热力学数据库")
         if problems:
@@ -1260,7 +1584,8 @@ class ModelBuilderPage(QWidget):
                 if answer != QMessageBox.Yes:
                     return
         overwrite = False
-        if selected and not self.read_only and not self._ct():
+        if (selected and not self.read_only and not self._ct()
+                and self.chemistry.original == self.chemistry.selector.currentText() == PHREEQC):
             box = QMessageBox(self)
             box.setWindowTitle("保存模型")
             box.setText(
@@ -1408,7 +1733,11 @@ class ModelBuilderPage(QWidget):
         except ValueError:
             QMessageBox.warning(self, "模板无效", "模板内容不是有效 JSON。")
             return
-        merged = apply_template_payload(self._collect_spec(), payload)
+        try:
+            merged = apply_template_payload(self._collect_spec(), payload)
+        except ValueError as exc:
+            QMessageBox.warning(self, "模板不兼容", str(exc))
+            return
         for key in ("_template_notes",):
             merged.pop(key, None)
         self._apply_spec(merged)
@@ -1507,7 +1836,7 @@ class ModelBuilderPage(QWidget):
         index = self.stage_table.rowCount()
         self.stage_table.insertRow(index)
         self.stage_table.setItem(index, 0, QTableWidgetItem(fluid))
-        for column in (1, 2, 3):
+        for column in (1, 2, 3, 5, 6):
             self.stage_table.setItem(index, column, QTableWidgetItem(""))
 
     def _ensure_paste_rows(self, table, needed: int) -> None:

@@ -8,6 +8,7 @@ from scipy import sparse
 from .petsc_coupling import CoupledWorld
 from .petsc_transport_groups import ComponentGroupWorld
 from .petsc_transport_interval import NeighborRows
+from .transport_diagnostics import ComponentDiagnostics, copy_to_record, merge_component_results
 
 
 def partitions(matrix, x, volume, addition, discharge, mobile, ranks, condensed):
@@ -59,7 +60,7 @@ def partitions(matrix, x, volume, addition, discharge, mobile, ranks, condensed)
     return cuts, pieces
 
 
-def advance_condensed(world, cuts, steps, h, data):
+def advance_condensed(world, cuts, steps, h, data, *, track_diagnostics=True):
     x, volume, addition, discharge, diag, parent, film_mobile, mobile_ratio, film_diag, required, equation = data
     count = x.shape[1]
     mobile = len(diag)
@@ -77,6 +78,8 @@ def advance_condensed(world, cuts, steps, h, data):
     iterations = 0
     relative_l2 = 0.
     totals = np.empty((2,count))
+    diagnostics = (ComponentDiagnostics(world.comm, x, volume, addition, discharge, steps)
+                   if track_diagnostics else None)
     try:
         rhs_mat.assemble()
         sol.assemble()
@@ -97,24 +100,38 @@ def advance_condensed(world, cuts, steps, h, data):
             iterations = max(iterations,world.ksp.getIterationNumber())
             solve_s += perf_counter()-start
             start = perf_counter()
+            previous = x.copy()
             x[:mobile] = sol.getDenseArray()*amplitudes
             x[mobile:] = (rhs[mobile:]-film_mobile[:,None]*x[parent])/film_diag[:,None]
             neighbors[:len(required)] = halo.exchange(x[:mobile])
             neighbors[len(required):] = x[mobile:]
             defect = equation @ neighbors-rhs
             scale = absolute @ np.abs(neighbors)+np.abs(rhs)
-            ratio = np.max(np.abs(defect)/np.maximum(scale,1e-300))
-            valid = reason>0 and np.isfinite(ratio) and np.isfinite(x).all()
-            peak = max(peak,world.comm.allreduce(float(ratio) if valid else np.inf, op=MPI.MAX))
-            if peak > 1e-9:
-                raise ValueError(f'Uncondensed finite-volume residual {peak}')
-            world.comm.Allreduce(np.stack(((defect*defect).sum(axis=0),(rhs*rhs).sum(axis=0))),totals,op=MPI.SUM)
-            relative_l2 = max(relative_l2,float((np.sqrt(totals[0])/np.maximum(np.sqrt(totals[1]),1e-300)).max()))
-            inf_norm = max(inf_norm,float(np.abs(defect).max()))
+            ratio = np.abs(defect)/np.maximum(scale,1e-300)
+            valid = reason>0 and np.isfinite(ratio).all() and np.isfinite(x).all()
+            if diagnostics is not None:
+                step_diag = diagnostics.update(previous, x, rhs, defect, ratio, addition, h, valid=valid)
+                step_peak = float(np.max(step_diag['scaled_defect']))
+                peak = max(peak,step_peak)
+                if step_peak > 1e-9:
+                    raise ValueError(f'Uncondensed finite-volume residual {step_peak}')
+                relative_l2 = max(relative_l2,float(np.max(step_diag['residual_relative'])))
+                inf_norm = max(inf_norm,float(np.max(step_diag['residual_abs_max'])))
+            else:
+                step_peak = world.comm.allreduce(float(np.max(ratio)) if valid else np.inf, op=MPI.MAX)
+                peak = max(peak,step_peak)
+                if step_peak > 1e-9:
+                    raise ValueError(f'Uncondensed finite-volume residual {step_peak}')
+                world.comm.Allreduce(np.stack(((defect*defect).sum(axis=0),(rhs*rhs).sum(axis=0))),totals,op=MPI.SUM)
+                relative_l2 = max(relative_l2,float((np.sqrt(totals[0])/np.maximum(np.sqrt(totals[1]),1.e-300)).max()))
+                inf_norm = max(inf_norm,float(np.abs(defect).max()))
             exported += h*(discharge @ x)
             check_s += perf_counter()-start
-        return dict(x=x,exported=exported,scaled_defect=peak,norm=relative_l2,inf=inf_norm,reasons=reasons,iterations=iterations,
+        result = dict(x=x,exported=exported,scaled_defect=peak,norm=relative_l2,inf=inf_norm,reasons=reasons,iterations=iterations,
                     rhs_s=rhs_s,solve_s=solve_s,check_s=check_s)
+        if diagnostics is not None:
+            result.update(diagnostics.finish(x))
+        return result
     finally:
         sol.destroy()
         rhs_mat.destroy()
@@ -173,6 +190,9 @@ class CondensedTransportWorld(ComponentGroupWorld):
                 exported[lo:hi] += result['exported']
             for reason,calls in members[0]['reasons'].items():
                 reasons[reason] = reasons.get(reason,0)+calls
+        merged = merge_component_results(
+            [results[group*width] for group in range(groups)], columns, steps)
+        merged['diagnostic_s'] = max(r.get('diagnostic_s', 0.) for r in results)
         record.update(film_condensation=True,mobile_rows=cuts[-1],eliminated_film_rows=len(x)-cuts[-1],
                       verified_original_rows=len(x),component_groups=groups,ranks_per_component_group=width,
                       component_column_boundaries=columns,subgroup_row_boundaries=cuts,
@@ -180,4 +200,5 @@ class CondensedTransportWorld(ComponentGroupWorld):
                       rhs_count=steps*count,convergence_reasons=reasons,max_iterations=max(r['iterations'] for r in results),
                       max_true_residual_inf=max(r['inf'] for r in results),max_true_relative_l2=max(r['norm'] for r in results),
                       max_local_scaled_defect=max(r['scaled_defect'] for r in results),solve_and_exchange_s=perf_counter()-start)
+        copy_to_record(record, merged)
         return final,exported,{name:max(r[name] for r in results) for name in ('rhs_s','solve_s','check_s')}

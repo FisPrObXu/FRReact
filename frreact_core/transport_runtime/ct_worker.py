@@ -137,10 +137,13 @@ def main():
     from geochemistry.v250.petsc_transport_condensed import CondensedTransportWorld
     action, number, path = sys.argv[1:]
     root = Path(path).resolve()
-    binding = read(root/"binding.json")
+    path = root/"retry-binding.json"
+    if not path.exists():
+        path = root/"binding.json"
+    binding = read(path)
     require(os.environ.get("FRREACT_LAUNCHER_HOLDS_SLOT") == "1"
             and os.environ.get("FRREACT_SLOT_TASK") == binding["task_id"]
-            and sha256_file(root/"binding.json") == os.environ.get("FRREACT_CT_BINDING_SHA")
+            and sha256_file(path) == os.environ.get("FRREACT_CT_BINDING_SHA")
             and MPI.COMM_WORLD.size == binding["resources"]["mpi_ranks"], "Missing CT slot or binding")
     world = CondensedTransportWorld(MPI.COMM_WORLD)
     error = None

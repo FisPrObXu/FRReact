@@ -193,7 +193,9 @@ class ClassFlow:
             matrix = sparse.csr_matrix((np.concatenate([diag,*offdiag]),
                      (np.concatenate([idx,*rows]), np.concatenate([idx,*cols]))),shape=(n,n))
             if linear_world() is not None:
-                correction,linear = linear_world().solve(matrix,rhs,'class_darcy_pressure',symmetric=True)
+                replay = getattr(self,'pressure_ksp_replay',None)
+                override = dict(ksp_tolerances=replay) if replay is not None else {}
+                correction,linear = linear_world().solve(matrix,rhs,'class_darcy_pressure',symmetric=True,**override)
                 backend = 'PETSc class Darcy pressure correction'
             elif n <= 25**3 and self.pressure_solver=='default':
                 correction = spsolve(matrix,rhs)

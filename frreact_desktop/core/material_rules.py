@@ -3,13 +3,23 @@ from copy import deepcopy
 from math import isfinite
 
 
-def from_native(config, key):
+def from_native(config, key, permissions=None):
     """Preserve the actual masks, priority and weight, including empty masks."""
     row = config["classes"][key]["material"]
     sites = config["class_model"]["precipitation"]
-    return {p: dict(dissolve=p in row["reactive_phases"], volume=p in row["volume_phases"],
-                    site=deepcopy(sites.get(p, {}).get(key)))
-            for p in config["chemistry"]["mineral_order"]}
+    dissolve_only = set(config["chemistry"].get("dissolve_only_phases") or ())
+    permissions = permissions or {}
+    result = {}
+    for phase in config["chemistry"]["mineral_order"]:
+        mode = permissions.get(phase) or (
+            "dissolve_only" if phase in dissolve_only else "equilibrium")
+        dissolve = phase in row["reactive_phases"]
+        if mode == "precipitate_only":
+            dissolve = False
+        result[phase] = dict(dissolve=dissolve,
+                             volume=phase in row["volume_phases"],
+                             site=deepcopy(sites.get(phase, {}).get(key)))
+    return result
 
 
 def check_rules(row, minerals):
@@ -33,6 +43,17 @@ def check_rules(row, minerals):
                 or type(site["weight"]) not in (float, int) or not isfinite(site["weight"])
                 or site["weight"] <= 0):
             raise ValueError(error)
+        info = minerals.get(phase)
+        mode = info.get("permission", "equilibrium") if isinstance(info, dict) else "equilibrium"
+        if mode not in ("equilibrium", "dissolve_only", "precipitate_only", "fixed"):
+            raise ValueError(f"区 {label} · {phase} · permission 矿相反应权限无效")
+        if mode == "precipitate_only" and rule["dissolve"]:
+            raise ValueError(f"区 {label} · {phase} · dissolve 仅沉淀候选相不能启用溶解")
+        if mode == "dissolve_only" and site is not None:
+            raise ValueError(f"区 {label} · {phase} · site 仅溶解相不能设置沉淀位置")
+        if (mode == "precipitate_only" and access == "可达" and site is None
+                and row.get("material_kind", "rock") == "rock"):
+            raise ValueError(f"区 {label} · {phase} · site 仅沉淀候选相须设置沉淀位置")
         if phase in row.get("restricted_precipitation_phases", ()) and (
                 not site or not rule["volume"] or access != "可达"):
             raise ValueError(f"区 {label} · {phase} 限域沉淀需要化学接触、沉淀位置和孔容反馈")

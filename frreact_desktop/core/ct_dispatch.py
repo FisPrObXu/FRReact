@@ -29,7 +29,15 @@ def check(dispatch, request):
 
 def status(dispatch):
     from frreact_core.native_status import read_status
-    return read_status(folder(dispatch["key"]))
+    root = folder(dispatch["key"])
+    update = read_status(root)
+    if update["state"] == "故障暂停" and not update["job"].get("first_failure"):
+        from ..tools.ct_recovery import diagnosis
+        reason = diagnosis(root/"initial")
+        if reason:
+            update["job"]["first_failure"] = reason
+            update["error"] = update["job"]["error"] = f'首次故障 · {reason}。{update["error"]}'
+    return update
 
 
 def launch(dispatch, *, resume=False, reconcile=None):
@@ -94,6 +102,8 @@ def control(params, action):
 
 def publish(cat, row, *, snapshot=None, cutoff=None):
     """Attach fields to the submitting desktop run without creating a research history."""
+    if cat.scalar("SELECT status FROM runs WHERE id=?", (row["id"],)) in (None, "CANCELLED"):
+        return
     from .accepted_fields import digest, register_accepted_fields, verified_package
     from .object_model import utc_now
     params = json.loads(row["params_json"])
@@ -188,7 +198,7 @@ def publish(cat, row, *, snapshot=None, cutoff=None):
 
 
 def refresh(cat):
-    rows = cat.query("""SELECT * FROM desktop_runs WHERE source='desktop'
+    rows = cat.query("""SELECT * FROM desktop_runs WHERE source='desktop' AND status<>'CANCELLED'
                     AND json_extract(params_json,'$.dispatch.route')='experiment'""")
     for row in rows:
         try:

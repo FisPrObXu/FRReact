@@ -97,20 +97,60 @@ def model_identity(data, engine):
 
 
 
+HYDRAULIC_PORT_MODEL = 'disjoint-native-contact-v1'
+LEGACY_HYDRAULIC_PORT_MODEL = 'legacy-subtraction'
+
+def archived_hydraulics(parent, material, layout, occupied, after):
+    """Reproduce a committed parent without applying the live port algorithm."""
+    model = after.get('hydraulic_port_model', LEGACY_HYDRAULIC_PORT_MODEL)
+    if model not in (HYDRAULIC_PORT_MODEL, LEGACY_HYDRAULIC_PORT_MODEL):
+        raise ValueError('Unknown archived hydraulic port model: '+str(model))
+    key = 'hydraulic_port_model_override'
+    previous = parent.data.get(key)
+    ksp_key = 'hydraulic_ksp_replay'
+    old_ksp = parent.data.get(ksp_key)
+    previous_linear = after.get('pressure_linear', {})
+
+    try:
+        parent.data[key] = model
+        if all(i in previous_linear for i in ('rtol','atol','max_it')):
+            parent.data[ksp_key] = {i:previous_linear[i] for i in ('rtol','atol','max_it')}
+        return parent.hydraulics(material,layout,occupied)
+    finally:
+        if previous is None:
+            parent.data.pop(key,None)
+        else:
+            parent.data[key] = previous
+        if old_ksp is None:
+            parent.data.pop(ksp_key,None)
+        else:
+            parent.data[ksp_key] = old_ksp
+
+
 def flow_at(data, material, placement, occupied):
     body = material if placement is None else placement.body(material,occupied)
     flow = ClassFlow(data['source'],data['grid'],body,data['config']['hydraulics'])
+    # Keep legacy bitwise replay available without changing frozen model inputs.
+    from os import getenv
+    override = data.get('hydraulic_port_model_override')
+    flow.split_native_ports = (getenv('FRREACT_HYDRAULIC_PORT_SPLIT', '1') != '0'
+                               if override is None else override == HYDRAULIC_PORT_MODEL)
+    flow.pressure_ksp_replay = data.get('hydraulic_ksp_replay')
     return flow, None if occupied is None or not occupied.any() else placement.conductance(flow,occupied)
 
 
 def transport_field(data, flow, volume, conductance):
     graph, qin, qout, hydraulic, faces, banks = flow.update(volume,False,face_conductance=conductance)
+    split = getattr(flow, 'split_native_ports', False)
+    reference_q = qin
     target = data.get('target_inlet_m3_s')
     if target is not None:
         if not np.isfinite(target) or target <= 0.:
             raise ValueError('The prescribed advective inlet rate must be finite and positive')
         # At fixed material conductance, the Darcy response is linear in head.
         # The absolute pressure used by chemistry and storage is independent.
+        if not qin > 0.:
+            raise ValueError('Prescribed inflow is impossible: no boundary-spanning hydraulic path')
         ratio = target/qin
         banks = directed_faces.scale_fields(banks,ratio)
         graph, qin, qout, divergence = directed_faces.as_graph(volume.reshape(flow.shape),banks,axis=flow.axis)
@@ -125,6 +165,11 @@ def transport_field(data, flow, volume, conductance):
         hydraulic = hydraulic | dict(face_array_sha256=digest.hexdigest(),inflow_m3_s=qin,outflow_m3_s=qout,
             interior_abs_divergence_m3_s=divergence,required_pressure_drop_Pa=flow.dp*ratio)
     feedback = data['config']['feedback']
+    if split:
+        hydraulic |= dict(hydraulic_port_model=HYDRAULIC_PORT_MODEL,
+                          reference_head_drop_Pa=flow.dp,
+                          equivalent_inflow_at_reference_head_m3_s=reference_q,
+                          boundary_control='fixed-inflow' if target is not None else 'fixed-head')
     directed_faces.add_symmetric_exchange(graph, volume.reshape(flow.shape), data['source']['bulk_m3'],
         flow.d, feedback['diffusion_m2_s'], feedback['dispersivity_m'], banks)
     return graph, qin, qout, hydraulic, faces

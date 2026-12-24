@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sysconfig
 from tempfile import TemporaryDirectory
@@ -14,6 +15,7 @@ from frreact_desktop.core.geo_request import digest, encode, store
 from frreact_desktop.tools.ct_experiment import compile_input, input_keys, require
 from frreact_desktop.tools.submit_geohistory import environment, idle, read, ROOT, DRIVER
 from frreact_desktop.paths import VAR_DIR
+from frreact_desktop.tools import ct_recovery as recovery
 
 
 def folder(key):
@@ -31,7 +33,7 @@ def binding_for(saved, key):
     from transport_runtime.ct_worker import sources
     from transport_runtime.contract import checked_contract, sha256_file, CONTRACT
     contract = checked_contract()
-    files = ["tools/ct_execution.py", "tools/ct_experiment.py", "tools/submit_geohistory.py",
+    files = ["tools/ct_execution.py", "tools/ct_recovery.py", "tools/ct_experiment.py", "tools/submit_geohistory.py",
              "core/authoring.py", "core/material_rules.py", "core/model_inputs.py"]
     return dict(task_id="ct-"+key, input_sha256=key, project_id=saved["project_id"],
                 model_revision_id=saved["model_revision_id"], sample_id=saved["sample_id"],
@@ -68,13 +70,15 @@ def stage(path):
                 binding_sha256=digest(encode(binding)), route="experiment")
 
 
-def validate(root):
+def validate(root, *, retry=False):
     key = root.name
     source = root/(key+".json")
     require(digest(source.read_bytes()) == key, "冻结输入摘要不符")
     saved = read(source)
     binding = binding_for(saved, key)
-    require((root/"binding.json").read_bytes() == encode(binding), "计算版本、库或输入已变化")
+    original = (root/"binding.json").read_bytes()
+    require(original == encode(binding), "恢复涉及未预期的程序变更")
+    require(not (root/"retry-binding.json").exists(), "存在其他恢复版本")
     return saved, binding
 
 
@@ -148,8 +152,12 @@ def initialize(root, saved, binding, report):
             finally:
                 os.chdir(previous)
         template = summary.pop("template_sha256")
+        if binding.get("prior_binding_sha256"):
+            once(root/"retry-capacity.json", encode(summary.pop("shared_capacity")))
         require(summary == read(root/"preflight.json"), "排队后预检内容发生变化")
-        once(prepared, encode(dict(template_sha256=template, implementation={
+        once(prepared, encode(dict(template_sha256=template,
+            capacity_sources={name: binding["sources"][name] for name in ("multisite.py", "reaction.py")},
+            implementation={
              name: h for name, h in binding["sources"].items() if (DRIVER/name).is_file()})))
     require(sha256_file(base/"input/a0-input.json") == read(prepared)["template_sha256"], "A0 输入变化")
     for action, label in (("equilibrate", "A0 构建中"), ("reopen", "A0 独立冷读回")):
@@ -162,6 +170,69 @@ def initialize(root, saved, binding, report):
     once(receipt, encode(admission))
     report("A0 已验", checkpoint=admission["checkpoint"], native_clock_s=0.)
     return admission
+
+
+_PHASE = rb'[A-Za-z0-9_()+.,:-]+'
+_EMPTY_PHASE = re.compile(rb'WARNING: Element [A-Za-z]+ is contained in ' + _PHASE +
+                          rb' \(which has 0\.0 mass\),\t\r?\n')
+_RETRY = re.compile(
+    rb'WARNING: (?:Element in phase, ' + _PHASE + rb', is not in model\.|'
+    rb'Maximum iterations exceeded, \d+|\d+ delta equal NaN|'
+    rb'Unknown input, no keyword has been specified\.|'
+    rb'Numerical method failed with this set of convergence parameters\.|'
+    rb'Trying (?:diagonal scaling|(?:diagonal scaling and )?(?:reduced|increased) tolerance [0-9e.+-]+|'
+    rb'smaller step size, pe step size [0-9., ]+) \.\.\. *)\r?\n')
+
+
+def _relay_phreeqc(source, stream):
+    """Count only complete, known warnings. Keep errors and mixed MPI lines verbatim."""
+    counts = {}
+    pending = None
+    skip_blank = False
+
+    def report():
+        for warning, count in counts.items():
+            if count > 1:
+                stream.write(f'[FRReact] x {count} including first occurrence: '.encode() + warning)
+        counts.clear()
+
+    for line in source:
+        if skip_blank and line in (b'\n', b'\r\n'):
+            skip_blank = False
+            continue
+        skip_blank = False
+        warning = None
+        if pending is not None:
+            if line in (b'but is not in solution or other phases.\n',
+                        b'but is not in solution or other phases.\r\n'):
+                warning = pending + line
+            else:
+                stream.write(pending)
+            pending = None
+        if warning is None:
+            if _EMPTY_PHASE.fullmatch(line):
+                pending = line
+                continue
+            if not _RETRY.fullmatch(line):
+                if line.startswith((b'ERROR:', b'Traceback ', b'Fatal ')):
+                    report()
+                    stream.write(line)
+                    stream.flush()
+                else:
+                    stream.write(line)
+                continue
+            warning = line
+        if warning not in counts:
+            if len(counts) >= 256:
+                report()
+            stream.write(warning)
+            stream.flush()
+        else:
+            skip_blank = True
+        counts[warning] = counts.get(warning, 0) + 1
+    report()
+    if pending is not None:
+        stream.write(pending)
 
 
 def launch_stage(root, binding, action, stage):
@@ -193,7 +264,8 @@ def launch_stage(root, binding, action, stage):
     store(log, encode(record))
     started = monotonic()
     with (work/f"{action}-{name}.log").open("xb") as stream:
-        proc = subprocess.run(args, env=env, stdout=stream, stderr=subprocess.STDOUT)
+        with subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+            _relay_phreeqc(proc.stdout, stream)
     record.update(finished_at=now(), wall_s=monotonic()-started, exit_status=proc.returncode)
     if usage.is_file() and usage.stat().st_size:
         resources = read(usage)
@@ -328,7 +400,7 @@ def acquire(guard, pause, global_pause):
     return False
 
 
-def execute(root):
+def execute(root, *, retry=False):
     from transport_runtime.contract import now
     from transport_runtime.slot import SLOT, PAUSE, CONTROL, QUEUE
     CONTROL.mkdir(parents=True, exist_ok=True)
@@ -352,7 +424,7 @@ def execute(root):
             store(file, encode(status))
 
         try:
-            saved, binding = validate(root)
+            saved, binding = validate(root, retry=retry)
             if completed:
                 receipt = read(root/"initial/a0.json")
                 require(receipt == verify_initial(root, binding), "已完成任务的初态不符")
@@ -372,11 +444,25 @@ def execute(root):
                         return status
                     if QUEUE.exists():
                         idle(read(QUEUE), [])
-                    saved, binding = validate(root)
+                    saved, binding = validate(root, retry=retry)
+                    if recovery.failed_action(root/"initial"):
+                        require(retry, "初态失败，核对原因后请手动恢复")
+                        action = recovery.check_attempt(root, status)
+                        if binding.get("prior_binding_sha256"):
+                            once(root/"retry-binding.json", encode(binding))
+                        status.setdefault("first_failure", recovery.diagnosis(root/"initial"))
+                        status["failure_archive"] = recovery.archive_attempt(root, status, action)
+                        report("A0 构建中")
                     a0 = initialize(root, saved, binding, report)
                     advance(root, saved, binding, a0, report)
         except Exception as exc:
-            report("故障暂停", error=f"{type(exc).__name__} · {exc}")
+            reason = recovery.diagnosis(root/"initial")
+            error = f"{type(exc).__name__} · {exc}"
+            if reason:
+                status.setdefault("first_failure", reason)
+                current = "" if reason == status["first_failure"] else f"本次 · {reason}。"
+                error = f'首次故障 · {status["first_failure"]}。{current}{error}'
+            report("故障暂停", error=error)
             raise
         return status
 
@@ -408,7 +494,7 @@ def main():
     else:
         if args.action == "resume":
             (root/"pause-after-commit").unlink(missing_ok=True)
-        result = execute(root)
+        result = execute(root, retry=args.action == "resume")
     print(json.dumps(result, ensure_ascii=False))
 
 

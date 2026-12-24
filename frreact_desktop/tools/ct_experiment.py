@@ -20,7 +20,10 @@ DAY = 86400
 
 def input_keys(saved):
     """Separate static assignment from subsequent feed history and UI metadata."""
+    from frreact_desktop.core.chemistry import engine, PHREEQC
     model = saved["model"]
+    require(engine(model) == PHREEQC and saved.get("chemistry_engine", PHREEQC) == PHREEQC,
+            "原 PhreeqcRM 模板不可用于其他引擎")
     ct = model["ct_source"]
     zones = [{k: v for k, v in r.items() if k not in ("name", "interpretation")}
              for r in sorted(model["materials"], key=lambda r: int(r["label"]))]
@@ -54,11 +57,8 @@ def material_map(model):
     return dict(class_map=mapping, empty_body_slots=vacant, interface_class=mapping[targets[0]])
 
 
-def native_materials(model, spec, chem):
-    from geochemistry.v250 import class_material, charge_policy
-    from transport_runtime.mineral_checks import review_classes
-    rules = dict(schema=class_material.SCHEMA, chemistry="reactive", hydraulics="evolving",
-                 charge_policy=charge_policy.VERSION, precipitation={}, capacity_limited_precipitation={})
+def material_rules(model, spec, chem):
+    rules = dict(precipitation={}, capacity_limited_precipitation={})
     cfg = dict(classes={}, class_model=rules, chemistry=chem)
     states = {("pore", "observed_void"): "existing_pore", ("rock", "retained"): "retained_rock",
               ("dense", "retained"): "retained_rock", ("fill", "reopened"): "complete_removal"}
@@ -85,6 +85,15 @@ def native_materials(model, spec, chem):
             if "2" in targets:
                 targets["3"] = deepcopy(targets["2"])
     cfg["classes"] = dict(sorted(cfg["classes"].items(), key=lambda pair: int(pair[0])))
+    return cfg
+
+
+def native_materials(model, spec, chem):
+    from geochemistry.v250 import class_material, charge_policy
+    from transport_runtime.mineral_checks import review_classes
+    cfg = material_rules(model, spec, chem)
+    cfg["class_model"].update(schema=class_material.SCHEMA, chemistry="reactive",
+                              hydraulics="evolving", charge_policy=charge_policy.VERSION)
     audit = review_classes(cfg, spec["interface_class"])
     for m in model["minerals"]:
         info = audit["phases"][m["name"]]
@@ -93,6 +102,46 @@ def native_materials(model, spec, chem):
                 math.isclose(m["molar_volume_m3_mol"], info["molar_volume_cm3_mol"]*1.e-6, rel_tol=1.e-14),
                 f"{m['name']} 需核对数据库、摩尔体积与原生有限平衡权限")
     return cfg, audit
+
+
+def grid_capacity(cfg, spec, labels, factor):
+    """Apply the same wet-contact and phase masks as the native owner factory."""
+    import numpy as np
+    from frreact_core.geochemistry.v250.class_material import contact_volumes
+    from frreact_core.geochemistry.v250.multisite import supports
+    require(labels.dtype == np.uint8 and labels.ndim == 3, "共享孔容检查需要 ZYX uint8 标签")
+    table = np.zeros(256, dtype=np.uint8)
+    reverse = {}
+    for code, slot in spec["class_map"].items():
+        table[int(code)] = int(slot)
+        reverse[slot] = code
+    classes = cfg["classes"]
+    ids = list(classes)
+    names = [reverse.get(k, "空位") for k in ids]
+    raw = table[labels]
+    require(not np.any(raw == 0) or "0" in reverse, "CT 标签与分区映射不一致")
+    volumes = contact_volumes(raw, classes, ids, factor, 1.)
+    contact = volumes.reshape(len(ids), -1).T
+    contact[:, ids.index(spec["interface_class"])] = 0.
+    rules = cfg["class_model"]["precipitation"]
+    phases = cfg["chemistry"]["mineral_order"]
+    configured = np.array([[k in rules.get(p, {}) for p in phases] for k in ids])
+    feedback = np.array([[p in classes[k]["material"]["volume_phases"] for p in phases] for k in ids])
+    body, wet, multi, _ = supports(ids, phases, configured, contact, feedback,
+                                  labels=names, shape=volumes.shape[1:])
+    indices = np.flatnonzero(wet[multi].any(axis=0) & ~body)
+    return dict(cells=int(multi.size), multi_cells=int(multi.sum()), labels=[names[i] for i in indices],
+                interface=reverse[spec["interface_class"]])
+
+
+def preflight_capacity(model, meta):
+    labels = authoring.checked_labels(model, meta)
+    spec = material_map(model)
+    cfg = material_rules(model, spec, dict(mineral_order=[m["name"] for m in model["minerals"]]))
+    summary = grid_capacity(cfg, spec, labels, labels.shape[2] // model["grid"]["nx"])
+    regions = "、".join(summary["labels"]) or "无"
+    return (f'兼容，多普通沉淀区共存 {summary["multi_cells"]}/{summary["cells"]} 格，'
+            f'涉及区 {regions}，独立界面区 {summary["interface"]}')
 
 
 def bound_feeds(model, registry):
@@ -139,6 +188,9 @@ def compile_input(path, folder):
     require(path.name == key + ".json", "冻结输入摘要不一致")
     saved = json.loads(raw)
     model = saved["model"]
+    from frreact_desktop.core.chemistry import engine, PHREEQC
+    require(engine(model) == PHREEQC and saved.get("chemistry_engine", PHREEQC) == PHREEQC,
+            "原 PhreeqcRM 模板不可用于其他引擎")
     require(saved["schema"] == "frreact.experiment-input/1" and not saved["parent_checkpoint"]
             and saved["solver"] == DEFAULT_SOLVER and model["authoring_mode"] == "ct-conditioned",
             "请提供独立 CT 初态的原生实验输入")
@@ -206,6 +258,8 @@ def compile_input(path, folder):
     store(label_path, blob)
     spec["labels"] = dict(path=str(label_path), sha256=array["sha256"])
     geo = geometry(frame, label_path, cfg, spec)
+    import numpy as np
+    capacity = grid_capacity(cfg, spec, np.frombuffer(blob, np.uint8).reshape(frame["shape_zyx"]), chem["factor"])
     aliases = {k: r["native"] for k, r in review["phases"].items()}
     recipes = list(feeds.values())
     components, vectors, mw = native_coordinates(recipes, aliases, chem)
@@ -240,7 +294,7 @@ def compile_input(path, folder):
     # Config class order must match the native target index, also for two-digit IDs.
     store(folder/"a0-input.json", json.dumps(payload, ensure_ascii=False, allow_nan=False).encode())
     return dict(input_sha256=key, template_sha256=digest((folder/"a0-input.json").read_bytes()),
-                database_sha256=db_sha, class_map=spec["class_map"], stages=events,
+                database_sha256=db_sha, class_map=spec["class_map"], stages=events, shared_capacity=capacity,
                 components=components, phases=order, **input_keys(saved))
 
 

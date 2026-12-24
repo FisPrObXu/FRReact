@@ -7,6 +7,7 @@ from scipy import sparse
 from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import splu
 from .petsc_coupling import linear_world
+from . import gem_numerics as controls
 
 from geochemistry.rc3.transport import GraphTransport
 
@@ -487,7 +488,74 @@ class ImplicitTransport(GraphTransport):
         self.setup_s = perf_counter()-started
         self.matrix_s = self.factor_s = self.substep_s = self.solve_s = 0.
         self.format_s = self.rhs_s = self.copy_s = self.validation_s = 0.
+        self.petsc_transport_call_s = 0.
         self.factors = []
+        self.diag_mode = 'strict'
+        self.component_relative_max = np.zeros(self.size)
+        self.component_final_relative = np.zeros(self.size)
+        self.component_scaled_max = np.zeros(self.size)
+        self.component_scaled_final = np.zeros(self.size)
+        self.component_correction_max = np.zeros(self.size)
+        self.component_relative_correction_max = np.zeros(self.size)
+        self.component_final_correction = np.zeros(self.size)
+        self.component_final_relative_correction = np.zeros(self.size)
+        self.flux_records = []
+
+    def _update_diagnostics(self,values):
+        if not isinstance(values,dict):
+            return
+        if 'numerics' in values:
+            self.diag_mode=values['numerics']
+        for key,attr in (('component_relative_residual','component_relative_max'),
+                         ('component_local_scaled_defect','component_scaled_max'),
+                         ('component_correction_magnitude','component_correction_max'),
+                         ('component_relative_correction','component_relative_correction_max')):
+            value=values.get(key)
+            if value is not None:
+                setattr(self,attr,np.maximum(getattr(self,attr),np.asarray(value,dtype=float)))
+        for final_key,attr,fallback in (
+                ('component_final_relative_residual','component_final_relative','component_relative_residual'),
+                ('component_final_local_scaled_defect','component_scaled_final','component_local_scaled_defect'),
+                ('component_final_correction','component_final_correction','component_correction_magnitude'),
+                ('component_final_relative_correction','component_final_relative_correction','component_relative_correction')):
+            value=values.get(final_key)
+            if value is None:
+                value=values.get(fallback)
+            if value is not None:
+                setattr(self,attr,np.asarray(value,dtype=float))
+        if isinstance(values.get('flux'),dict):
+            self.flux_records.append(values['flux'])
+
+    def _merged_flux(self):
+        if not self.flux_records:
+            return None
+        if len(self.flux_records)==1:
+            return self.flux_records[0]
+        records=self.flux_records
+        def add(key):
+            arrays=[np.asarray(r[key],dtype=float) for r in records if key in r]
+            return np.sum(arrays,axis=0) if arrays else None
+        initial=np.asarray(records[0]['initial_inventory_mol'],dtype=float)
+        final=np.asarray(records[-1]['final_inventory_mol'],dtype=float)
+        inlet=add('inlet_mol'); exported=add('exported_mol')
+        full=add('full_step_error_mol'); cumulative=add('cumulative_error_mol')
+        scale=add('scale_mol')
+        max_sub=np.max(np.asarray([r['max_substep_error_mol'] for r in records],dtype=float),axis=0)
+        max_rel=np.max(np.asarray([r.get('max_substep_relative_error',[0.]*len(initial)) for r in records],dtype=float),axis=0)
+        substeps=[row for r in records for row in r.get('substep_error_mol',[])]
+        full_rel=np.abs(full)/np.maximum(scale,1.e-300)
+        cumulative_rel=np.abs(cumulative)/np.maximum(scale,1.e-300)
+        return dict(initial_inventory_mol=initial.tolist(),
+                    final_inventory_mol=final.tolist(),
+                    inlet_mol=inlet.tolist(),exported_mol=exported.tolist(),
+                    full_step_error_mol=full.tolist(),
+                    full_step_relative_error=full_rel.tolist(),
+                    cumulative_error_mol=cumulative.tolist(),
+                    cumulative_relative_error=cumulative_rel.tolist(),
+                    cumulative_vs_full_error_mol=(cumulative-full).tolist(),
+                    max_substep_error_mol=max_sub.tolist(),
+                    max_substep_relative_error=max_rel.tolist(),
+                    substep_error_mol=substeps,scale_mol=scale.tolist())
 
     def step(self, c, t, dt):
         x = np.asarray(c, float)
@@ -547,11 +615,14 @@ class ImplicitTransport(GraphTransport):
         if world is not None and world.transport_method=='superlu-dist-local' and not self.correct_component_roundoff:
             started=perf_counter()
             final,outflow,timing=world.transport_interval(matrix,x,self.volume,h*inlet,self.outflow_rates,h,self.substeps,record)
-            self.substep_s += perf_counter()-started
+            elapsed=perf_counter()-started
+            self.substep_s += elapsed
+            self.petsc_transport_call_s += elapsed
             self.rhs_s += timing['rhs_s']
             self.solve_s += timing['solve_s']
             self.validation_s += timing['check_s']
             self.max_local_scaled_defect=max(self.max_local_scaled_defect,record['max_local_scaled_defect'])
+            self._update_diagnostics(record)
             return final,dt*inlet.sum(axis=0),outflow
         check_residual = None
         assemble_rhs = None
@@ -563,12 +634,31 @@ class ImplicitTransport(GraphTransport):
                 check_residual = _CSRResidualCheck(matrix,compiled_check)
                 self.format_s += perf_counter()-started
         absolute_matrix = np.abs(matrix) if check_residual is None else None
+        diagnostic_absolute = np.abs(matrix) if check_residual is not None else None
         cell_capacity = self.volume + h*self.outflow_rates
         component_capacity = self.component_volume + h*self.component_outflow
         outflow = np.zeros(self.size)
         # The inlet and the matrix are fixed throughout this fluid interval.
         rhs = np.empty(x.shape, dtype=float)
         substep_inlet = h*inlet
+        diagnostic_initial_x = x.copy()
+        diagnostic_initial_inventory = self.volume @ diagnostic_initial_x
+        diagnostic_initial_abs = np.sum(np.abs(self.volume[:,None]*diagnostic_initial_x),axis=0)
+        diagnostic_addition_abs = self.substeps*np.sum(np.abs(substep_inlet),axis=0)
+        diagnostic_exported = np.zeros(self.size)
+        diagnostic_exported_abs = np.zeros(self.size)
+        diagnostic_cumulative = np.zeros(self.size)
+        diagnostic_max_sub = np.zeros(self.size)
+        diagnostic_max_sub_relative = np.zeros(self.size)
+        diagnostic_substep_errors = []
+        diagnostic_component_relative_max = np.zeros(self.size)
+        diagnostic_component_scaled_max = np.zeros(self.size)
+        diagnostic_component_correction_max = np.zeros(self.size)
+        diagnostic_component_relative_correction_max = np.zeros(self.size)
+        diagnostic_component_final_relative = np.zeros(self.size)
+        diagnostic_component_final_scaled = np.zeros(self.size)
+        diagnostic_component_final_correction = np.zeros(self.size)
+        diagnostic_component_final_relative_correction = np.zeros(self.size)
         substep_start = perf_counter()
         for _ in range(self.substeps):
             started = perf_counter()
@@ -578,6 +668,7 @@ class ImplicitTransport(GraphTransport):
             else:
                 assemble_rhs(self.volume,x,substep_inlet,rhs)
             self.rhs_s += perf_counter()-started
+            previous = x.copy()
             started = perf_counter()
             candidate = solve(rhs,x)
             if batched is None:
@@ -595,31 +686,109 @@ class ImplicitTransport(GraphTransport):
             if check_residual is None:
                 residual = matrix @ candidate - rhs
                 scale = absolute_matrix @ np.abs(candidate) + np.abs(rhs)
-                scaled_defect = float(np.max(np.abs(residual)/np.maximum(scale,1e-300)))
+                diagnostic_residual = residual
+                diagnostic_scale = scale
+                ratio = np.abs(residual)/np.maximum(scale,1e-300)
+                scaled_defect = float(np.max(ratio))
             else:
                 scaled_defect = check_residual(rhs,candidate)
+                diagnostic_residual = matrix @ candidate - rhs
+                diagnostic_scale = diagnostic_absolute @ np.abs(candidate) + np.abs(rhs)
+                ratio = np.abs(diagnostic_residual)/np.maximum(diagnostic_scale,1e-300)
             self.max_local_scaled_defect = max(self.max_local_scaled_defect,scaled_defect)
             if not np.isfinite(candidate).all() or scaled_defect > 1e-9:
-                if check_residual is not None:
-                    residual = matrix @ candidate - rhs
-                    scale = np.abs(matrix) @ np.abs(candidate) + np.abs(rhs)
-                row,column = np.unravel_index(np.argmax(np.abs(residual)/np.maximum(scale,1e-300)),residual.shape)
+                row,column = np.unravel_index(np.argmax(ratio),ratio.shape)
                 raise ValueError(f'Implicit transport finite-volume residual {scaled_defect:.3g} '
                                  f'at row {row}, component {column}')
             self.validation_s += perf_counter()-started
-            outflow += h*(self.outflow_rates @ candidate)
+            component_scaled = np.max(ratio,axis=0)
+            diagnostic_component_scaled_max = np.maximum(diagnostic_component_scaled_max,component_scaled)
+            diagnostic_component_final_scaled = component_scaled
+            delta_correction = candidate-previous
+            abs_correction = np.abs(delta_correction)
+            denom = np.maximum(np.abs(previous),np.abs(candidate))
+            correction_relative = np.max(np.divide(abs_correction,denom,
+                out=np.zeros_like(abs_correction),where=denom>0),axis=0)
+            correction_abs = np.max(abs_correction,axis=0)
+            diagnostic_component_correction_max = np.maximum(diagnostic_component_correction_max,correction_abs)
+            diagnostic_component_relative_correction_max = np.maximum(
+                diagnostic_component_relative_correction_max,correction_relative)
+            diagnostic_component_final_correction = correction_abs
+            diagnostic_component_final_relative_correction = correction_relative
+            residual_norm = np.sqrt(np.sum(diagnostic_residual**2,axis=0))
+            rhs_norm = np.sqrt(np.sum(rhs**2,axis=0))
+            component_relative = residual_norm/np.maximum(rhs_norm,1.e-300)
+            diagnostic_component_relative_max = np.maximum(
+                diagnostic_component_relative_max,component_relative)
+            diagnostic_component_final_relative = component_relative
+            substep_out = h*(self.outflow_rates @ candidate)
+            outflow += substep_out
+            diagnostic_exported += substep_out
+            diagnostic_exported_abs += np.abs(substep_out)
+            delta_inventory = self.volume @ (candidate-previous)
+            step_error = delta_inventory + substep_out - substep_inlet.sum(axis=0)
+            step_scale = (np.sum(np.abs(self.volume[:,None]*(candidate-previous)),axis=0)+
+                          np.sum(np.abs(substep_inlet),axis=0)+np.abs(substep_out))
+            step_relative = np.abs(step_error)/np.maximum(step_scale,1.e-300)
+            diagnostic_cumulative += step_error
+            diagnostic_max_sub = np.maximum(diagnostic_max_sub,np.abs(step_error))
+            diagnostic_max_sub_relative = np.maximum(diagnostic_max_sub_relative,step_relative)
+            diagnostic_substep_errors.append([float(v) for v in step_error])
             x = candidate
         self.substep_s += perf_counter()-substep_start
         if batched is not None:
             self.copy_s += batched.copy_s
             self.solve_s += batched.solve_s
+        diagnostic_final_x = x
+        diagnostic_final_inventory = self.volume @ diagnostic_final_x
+        diagnostic_final_abs = np.sum(np.abs(self.volume[:,None]*diagnostic_final_x),axis=0)
+        diagnostic_inlet = dt*inlet.sum(axis=0)
+        full_error = (diagnostic_final_inventory-diagnostic_initial_inventory+
+                      diagnostic_exported-diagnostic_inlet)
+        full_scale = (diagnostic_initial_abs+diagnostic_final_abs+
+                      diagnostic_addition_abs+diagnostic_exported_abs)
+        cumulative_relative = np.abs(diagnostic_cumulative)/np.maximum(full_scale,1.e-300)
+        full_relative = np.abs(full_error)/np.maximum(full_scale,1.e-300)
+        flux = dict(
+            initial_inventory_mol=[float(v) for v in diagnostic_initial_inventory],
+            final_inventory_mol=[float(v) for v in diagnostic_final_inventory],
+            inlet_mol=[float(v) for v in diagnostic_inlet],
+            exported_mol=[float(v) for v in diagnostic_exported],
+            full_step_error_mol=[float(v) for v in full_error],
+            full_step_relative_error=[float(v) for v in full_relative],
+            cumulative_error_mol=[float(v) for v in diagnostic_cumulative],
+            cumulative_relative_error=[float(v) for v in cumulative_relative],
+            cumulative_vs_full_error_mol=[float(v) for v in diagnostic_cumulative-full_error],
+            max_substep_error_mol=[float(v) for v in diagnostic_max_sub],
+            max_substep_relative_error=[float(v) for v in diagnostic_max_sub_relative],
+            substep_error_mol=diagnostic_substep_errors,
+            scale_mol=[float(v) for v in full_scale])
+        self._update_diagnostics(dict(
+            numerics=controls.BOUNDED if world is not None and getattr(world,'bounded_ct',False) else 'strict',
+            backward_limit=controls.BACKWARD,update_limit=controls.LINEAR,
+            component_relative_residual=[float(v) for v in diagnostic_component_relative_max],
+            component_final_relative_residual=[float(v) for v in diagnostic_component_final_relative],
+            component_local_scaled_defect=[float(v) for v in diagnostic_component_scaled_max],
+            component_final_local_scaled_defect=[float(v) for v in diagnostic_component_final_scaled],
+            component_correction_magnitude=[float(v) for v in diagnostic_component_correction_max],
+            component_relative_correction=[float(v) for v in diagnostic_component_relative_correction_max],
+            component_final_correction=[float(v) for v in diagnostic_component_final_correction],
+            component_final_relative_correction=[float(v) for v in diagnostic_component_final_relative_correction],
+            flux=flux))
         return x, dt*inlet.sum(axis=0), outflow
 
     def report(self):
         timing = dict(graph_operator=self.setup_s,matrix=self.matrix_s,format_conversion=self.format_s,
                       rhs_assembly=self.rhs_s,array_copy=self.copy_s,validation=self.validation_s,substeps=self.substep_s)
         if linear_world() is not None:
-            timing.update(petsc_setup=self.factor_s,petsc_solve=self.solve_s)
+            def total(key):
+                return sum(float(row.get(key,0.)) for row in self.factors if isinstance(row,dict))
+            timing.update(petsc_setup=self.factor_s,petsc_solve=self.solve_s,
+                          petsc_transport_interval=self.petsc_transport_call_s,
+                          petsc_operator_pack_s=total('operator_pack_s'),
+                          petsc_solve_dispatch_s=total('solve_dispatch_s'),
+                          petsc_transport_pack_s=total('transport_pack_s'),
+                          petsc_transport_dispatch_s=total('transport_dispatch_s'))
         elif self.solver == JACOBI_SOLVER:
             timing.update(diagonal_setup=self.factor_s,jacobi_sweeps=self.solve_s)
         else:
@@ -628,4 +797,15 @@ class ImplicitTransport(GraphTransport):
                     maximum_local_scaled_defect=self.max_local_scaled_defect,
                     maximum_conservation_shift_mol_L=self.max_conservation_shift_mol_L,
                     factorization=dict(requested_ordering=self.ordering if linear_world() is None else None, factors=self.factors),
-                    linear_timing_s=timing)
+                    linear_timing_s=timing,
+                    numerics=self.diag_mode,
+                    backward_limit=controls.BACKWARD,relative_limit=controls.LINEAR,update_limit=controls.LINEAR,
+                    component_relative_residual=[float(v) for v in self.component_relative_max],
+                    component_final_relative_residual=[float(v) for v in self.component_final_relative],
+                    component_local_scaled_defect=[float(v) for v in self.component_scaled_max],
+                    component_final_local_scaled_defect=[float(v) for v in self.component_scaled_final],
+                    component_correction_magnitude=[float(v) for v in self.component_correction_max],
+                    component_relative_correction=[float(v) for v in self.component_relative_correction_max],
+                    component_final_correction=[float(v) for v in self.component_final_correction],
+                    component_final_relative_correction=[float(v) for v in self.component_final_relative_correction],
+                    flux=self._merged_flux())

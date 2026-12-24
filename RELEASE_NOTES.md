@@ -1,4 +1,18 @@
-# FRReact 2.5.33 software preview
+# FRReact releases
+
+## Desktop 0.3.28 · 24 December 2026
+
+[Windows x64 setup](https://github.com/FisPrObXu/FRReact/releases/download/v2.5.33-preview.20261224/FRReact-Setup.exe) · [Ubuntu 24.04 amd64 package](https://github.com/FisPrObXu/FRReact/releases/download/v2.5.33-preview.20261224/FRReact-ubuntu-amd64.deb) · [Desktop source](https://github.com/FisPrObXu/FRReact/releases/download/v2.5.33-preview.20261224/FRReact-source.zip) · [SHA-256 checksums](https://github.com/FisPrObXu/FRReact/releases/download/v2.5.33-preview.20261224/SHA256SUMS)
+
+- Close a single manager tab after reordering, resize experiment columns and panels, and switch between English and Chinese without changing input values.
+- Inspect creation times, reorder queued jobs within one engine, and schedule, export or remove field snapshots.
+- The source includes high-temperature PhreeqcRM and GEMS3K adapters, mineral precipitation and finite inventory handling, and pore-volume corrections.
+- Both installers launch the same Qt workbench through `bin/frreact`. Windows requires WSL 2, WSLg and a default Ubuntu 24.04 distribution. Follow the [installation steps](https://github.com/FisPrObXu/FRReact/blob/v2.5.33-preview.20261224/README.md) before running the unsigned Windows installer. Desktop dependencies are installed per user.
+- Production solver libraries, thermodynamic datasets, registered simulations and research results require separate provisioning. This preview covers the desktop and synthetic checks.
+
+The desktop ZIP contains the installation source. The full GitHub tree also retains the synthetic tutorials, verification tools, previous examples and extended tests.
+
+## Earlier preview · 15 December 2026
 
 Software by Jingbo Xu, Nanjing University, School of Earth Science and Engineering. The selected licence for cleared FRReact code is MIT. Third-party terms are separate.
 

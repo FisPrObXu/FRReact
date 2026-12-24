@@ -107,8 +107,11 @@ class ManualDialog(QDialog):
     # ------------------------------------------------------------------ helpers
     @staticmethod
     def _load_manifest() -> dict:
+        from .language import current
+        lang = current()
+        manifest = MANIFEST.with_name("manual_manifest_en.json") if lang and lang.code == "en" else MANIFEST
         try:
-            return json.loads(MANIFEST.read_text(encoding="utf-8"))
+            return json.loads(manifest.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {"title": "FRReact 科研操作手册", "topics": []}
 

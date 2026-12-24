@@ -963,7 +963,7 @@ def make_grid(reg, validated, flow):
 
 
 def worker_arguments(project, run):
-    return [sys.executable, '-B', str(APP/'gui/v250_workbench.py'), '--project-worker', project, run]
+    return [sys.executable, '-B', str(APP/'gui/project_worker.py'), '--project-worker', project, run]
 
 
 def queue(reg, config, preview_identity, *, configuration_run=None, inherited_mpi_partitions=None):
@@ -988,7 +988,7 @@ def queue(reg, config, preview_identity, *, configuration_run=None, inherited_mp
     defaults=template_library.numerical_defaults(cfg,inherited_mpi_partitions=inherited_mpi_partitions)
     code_files=(Path(__file__),Path(history.__file__),HYD/'darcy_petsc.py',
                 Path(template_library.__file__),Path(template_parameters.__file__),Path(clock.__file__),
-                APP/'gui/v250_workbench.py')
+                APP/'gui/project_worker.py')
     code_files+=history.finite_kernel_paths()
     if reaction_policy.FIELD in cfg['chemistry']:
         code_files+=(Path(reaction_policy.__file__),)
@@ -1133,7 +1133,7 @@ def _bind_worker_reaction_identity(db, project, job, cfg, current, snapshot, ids
         raise ValueError('已冻结输入发生变化')
     required = {str(path.relative_to(ROOT)) for path in (
         Path(__file__), Path(history.__file__), HYD/'run_hydraulics.py', HYD/'darcy_petsc.py',
-        APP/'gui/v250_workbench.py', *history.coupled_code_paths(cfg))}
+        APP/'gui/project_worker.py', *history.coupled_code_paths(cfg))}
     if not required <= snapshot['code_sha256'].keys():
         raise ValueError('提交快照缺少计算进程所用的源码')
     verification = dict(submitted=submitted, verified_worker=ids,

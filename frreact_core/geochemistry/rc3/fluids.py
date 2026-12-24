@@ -6,6 +6,7 @@ import re
 import numpy as np
 from solver_build_identity import digest
 from .raw_totals import normalize_native_input
+from .database_input import phreeqc_database
 
 ASSETS=Path(__file__).resolve().parents[1]/'runtime_assets'
 ATM_PA=101325.
@@ -136,7 +137,8 @@ def bind_recipes(database_id, recipes, *, component_h2o=False, database_override
         if rc not in (None,0):raise ValueError(f'{op}: {engine.GetErrorString()} (rc={rc})')
     engine.SetErrorHandlerMode(0)
     check(engine.SetComponentH2O(bool(component_h2o)),'component convention')
-    check(engine.LoadDatabase(str(path)),'LoadDatabase')
+    with phreeqc_database(path) as loadable:
+        check(engine.LoadDatabase(str(loadable)),'LoadDatabase')
     output='SELECTED_OUTPUT 1\n -reset false\n -high_precision true\n -pH true\n -charge_balance true\n -percent_error true\n'
     deck=''.join(blocks)+output+'END\n'
     check(engine.RunString(True,True,False,normalize_native_input(deck)),'aqueous recipe input')

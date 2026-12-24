@@ -62,6 +62,7 @@ class RunStatus(str, Enum):
     QUEUED = "QUEUED"
     RUNNING = "RUNNING"
     PAUSED = "PAUSED"
+    CANCELLED = "CANCELLED"
     COMPLETED = "COMPLETED"
     REJECTED = "REJECTED"
     FAILED = "FAILED"
@@ -71,7 +72,7 @@ class RunStatus(str, Enum):
     @property
     def terminal(self) -> bool:
         return self in {RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.REJECTED,
-                        RunStatus.ARCHIVED, RunStatus.SUPERSEDED}
+                        RunStatus.ARCHIVED, RunStatus.SUPERSEDED, RunStatus.CANCELLED}
 
     @property
     def reusable(self) -> bool:
@@ -86,7 +87,8 @@ RUN_TRANSITIONS: dict[RunStatus, set[RunStatus]] = {
     RunStatus.PREFLIGHT: {RunStatus.QUEUED, RunStatus.REJECTED, RunStatus.DRAFT},
     RunStatus.QUEUED: {RunStatus.RUNNING, RunStatus.REJECTED, RunStatus.PAUSED},
     RunStatus.RUNNING: {RunStatus.PAUSED, RunStatus.COMPLETED, RunStatus.FAILED},
-    RunStatus.PAUSED: {RunStatus.RUNNING, RunStatus.ARCHIVED, RunStatus.FAILED},
+    RunStatus.PAUSED: {RunStatus.RUNNING, RunStatus.ARCHIVED, RunStatus.FAILED, RunStatus.CANCELLED},
+    RunStatus.CANCELLED: set(),
     RunStatus.COMPLETED: {RunStatus.ARCHIVED, RunStatus.SUPERSEDED},
     RunStatus.FAILED: {RunStatus.ARCHIVED, RunStatus.QUEUED},
     RunStatus.REJECTED: {RunStatus.ARCHIVED, RunStatus.DRAFT},

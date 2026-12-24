@@ -1,46 +1,42 @@
 # FRReact
 
-**Software author** Jingbo Xu · Nanjing University, School of Earth Science and Engineering
+**FRReact: A multiscale framework for coupled fluid-rock reactive transport**
 
-**MIT License** (SPDX-License-Identifier: MIT) applies only to FRReact code cleared for release under those terms. [LICENSE](LICENSE) uses the official [OSI text](https://opensource.org/license/mit). Copyright 2026 Jingbo Xu. Dependencies, external data and third-party notices retain their own terms. See [AUTHORS.md](AUTHORS.md) and [CITATION.cff](CITATION.cff).
+Software by Jingbo Xu, School of Earth Science and Engineering, Nanjing University.
 
-FRReact assembles image-derived material inventories, two water domains and reactive transport with hydraulic feedback. The desktop uses Qt. Local examples use synthetic data only.
+## Desktop preview · 24 December 2026
 
-Companion manuscript — **FRReact: A multiscale framework for coupled fluid-rock reactive transport**
+| Platform | Download | Requirements |
+| --- | --- | --- |
+| Ubuntu | [Debian package](https://github.com/FisPrObXu/FRReact/releases/download/v2.5.33-preview.20261224/FRReact-ubuntu-amd64.deb) | Ubuntu 24.04 x86-64 |
+| Windows | [Windows installer](https://github.com/FisPrObXu/FRReact/releases/download/v2.5.33-preview.20261224/FRReact-Setup.exe) | Windows x64 with WSL 2, WSLg and Ubuntu 24.04 |
+| Source | [Desktop source ZIP](https://github.com/FisPrObXu/FRReact/releases/download/v2.5.33-preview.20261224/FRReact-source.zip) | Python 3.12 and dpkg-deb for packaging |
 
-## Install and check
+Check the [SHA-256 sums](https://github.com/FisPrObXu/FRReact/releases/download/v2.5.33-preview.20261224/SHA256SUMS) before installation. See the [release notes](https://github.com/FisPrObXu/FRReact/releases/tag/v2.5.33-preview.20261224), [English guide](docs/FRREACT_USER_MANUAL_EN.md) or [中文手册](docs/FRREACT_USER_MANUAL_CN.md).
 
-Use Linux x86-64 or WSL2 with Python 3.12. Use WSLg for the interactive desktop. Work on a Linux filesystem and keep the delivered archive intact. Copy the verified source into a separate working directory. See [installation and exercises](TUTORIAL_CN.md) for dependency sources, expected output and troubleshooting.
+FRReact couples fluid transport, aqueous chemistry and mineral reactions. This build contains the Qt research workbench, English and Chinese UI, source for both engine adapters, and synthetic regression tests. All paths launch the same `bin/frreact`. See [software terms](LICENSES.md) and [MIT license](LICENSE).
 
-```bash
-python3.12 -m venv var/runtime/analysis/venv
-py=var/runtime/analysis/venv/bin/python
-"$py" -I -m pip install -r requirements-desktop.txt -r requirements-native.txt
-"$py" -I -m pip check
-bin/frreact verify
-bin/frreact test
-QT_QPA_PLATFORM=offscreen "$py" -I -B tools/check_qt_workflow.py
-bin/frreact desktop
+## Ubuntu 24.04 x86-64
+
+Install with `sudo apt install ./FRReact-ubuntu-amd64.deb`, then run `frreact --install` as your regular user. Open FRReact from Applications or run `frreact desktop`. The package downloads the desktop wheels into a user-owned virtual environment on first use. For offline setup, point `PIP_FIND_LINKS` to a compatible wheelhouse and set `PIP_NO_INDEX=1`. Run `frreact --check` to verify the archive without installing it.
+
+## Windows x64 with WSL 2
+
+Use [WSLg](https://learn.microsoft.com/windows/wsl/tutorials/gui-apps) with Ubuntu 24.04 as the default WSL 2 distribution and a regular Linux user. Install these Ubuntu dependencies first.
+
+```sh
+sudo apt update
+sudo apt install python3-venv openmpi-bin libgl1 libegl1 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libxcb-xinerama0 libxcb-render-util0 libsm6 libxrender1 libfontconfig1 libdbus-1-3
 ```
 
-For a full installation exercise including the native example, start with a fresh working copy and use `tools/check_install.sh /path/to/deps` instead. The builder verifies two upstream archives and reconstructs six serialization precision changes locally. Run `examples/quickstart/check_native_pair.py` with the resulting local runtime and example database. It verifies two daily updates, cold restart and refusal of corrupted or duplicate resumes.
+Check the published SHA-256 before opening the unsigned preview. Run `FRReact-Setup.exe`, confirm the installation, then use **FRReact (WSL)** in Start. Keep the same default distribution. The installer embeds the same Linux payload and downloads desktop wheels. The GUI and solver run under Linux. `FRReact-Setup.exe --check` tests unpacking and the entry point without creating a shortcut or installing dependencies.
 
-## Scope
+## Data and scope
 
-The synthetic serial example uses SciPy and PhreeqcRM. Distributed PETSc, SuperLU_DIST and MPI require separate provisioning. A real CT run also needs a qualified local runtime, registered solution inputs, database access and an independent qualification record. No real CT, benchmark initial state, solver binary, thermodynamic database or native patch file is supplied. The optional controlled-input reader cannot start a research history. Synthetic checks do not qualify a production dataset.
+Both installers preserve existing projects. The application, virtual environment and user data reside in `~/.local/share/frreact` in Linux. Repeating setup retries an interrupted dependency install. A different existing build blocks replacement. Back up the whole directory including user data before changing versions. Removing the Debian package or Windows shortcut leaves this directory intact.
 
-See [terms](LICENSES.md), [citation](CITATION.md) and [release notes](RELEASE_NOTES.md). Local verification conveys no public release permission.
+This preview covers desktop installation. Native PETSc/MPI, PhreeqcRM, GEMS3K, thermodynamic data, registered input packages and production services require separate provisioning and qualification. No research data, registered jobs, credentials or checkpoints are distributed. Do not use the preview as a replacement for a running production installation.
 
-## Reproduce a result
+## Build
 
-The small checks use one CPU process. For a single-threaded run set OMP_NUM_THREADS and OPENBLAS_NUM_THREADS to 1. A display server is needed only for interactive windows. Compilation needs Python development headers, a C++ compiler, CMake, SWIG, Make and zlib. See the [native example](examples/quickstart/NATIVE_PAIR.md) for exact downloads and commands. No production cluster or research account is needed.
-
-1. Run `bin/frreact verify` to check hydraulic conductance, allocation and exchange on synthetic cells.
-2. Build the local example runtime. In separate Python processes run the native pair with `start`, `resume` and `verify`. Expect 86,400 s and 172,800 s, followed by a read at the same final clock. The interfacial pH is approximately 9.9183 and 9.9194. The restart checker also rejects a truncated state and duplicate resume.
-3. Use a fresh copy for the desktop exercise. With the virtual environment above run `"$py" -I -B tools/check_qt_workflow.py --prepare`. Change stage A from 25 to 26 °C, inspect the generated input and save it. Run the same command with `--interactive`, select QASand and run QA Sandbox once from Compute Manager. Inspect the two stages. After closing the window, use `--inspect` for pressure in Pa and integrated pore volume in cubic metres. Reopen using `--interactive` to verify persistence. No real calculation is submitted.
-
-The [user guide](docs/FRREACT_USER_MANUAL_CN.md) covers the desktop. The teaching sandbox generates demonstration fields independently of the native chemistry example. The separate research configuration uses 30 MPI ranks in five component groups with a 60 GiB memory budget. Those are host settings, not minimum requirements for the tutorials.
-
-### Local chemistry task
-
-The build extracts phreeqc.dat from the separately acquired PhreeqcRM archive. The teaching window registers the verified file in its own catalog. In Compute Manager choose **新建教学计算 · 串行 / MPI 双进程** to create a two-cell task. Select serial or two MPI processes and run the restart check. Missing optional dependencies allow a draft only. The graphical sandbox runs on one process. See [section 6](TUTORIAL_CN.md) for the separate MPI environment and output paths.
+Run `python3 packaging/build.py` on Ubuntu with dpkg-deb, then `packaging\build-windows.ps1` in Windows PowerShell with the .NET Framework compiler. Outputs go to `dist/desktop-preview`. The source archive uses an explicit file list. After setup, run `QT_QPA_PLATFORM=offscreen bin/frreact python -m unittest discover -s tests/desktop` from the installed directory.

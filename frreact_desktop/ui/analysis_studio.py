@@ -94,14 +94,15 @@ class AnalysisStudio(QWidget):
         operation_box = QGroupBox("分析方式")
         op_form = QFormLayout(operation_box)
         self.operation_combo = QComboBox()
+        from .language import variable_label
         for label, value in OPERATIONS:
-            self.operation_combo.addItem(label, value)
+            variable_label(self.operation_combo,label,value)
         self.variable_combo = QComboBox()
         self.variable2_combo = QComboBox()
         self.color_combo = QComboBox()
         self.axis_combo = QComboBox()
         for label, value in (("X 轴", "x"), ("Y 轴", "y"), ("Z 轴", "z")):
-            self.axis_combo.addItem(label, value)
+            variable_label(self.axis_combo,label,value)
         self.slice_index = QSpinBox()
         self.slice_index.setRange(0, 999)
         self.slice_index.setValue(12)
@@ -343,9 +344,9 @@ class AnalysisStudio(QWidget):
                 label += f" [{row['unit']}]"
             if not row["native"]:
                 label += " · 派生"
-            self.variable_combo.addItem(label, row["key"])
-            self.variable2_combo.addItem(label, row["key"])
-            self.color_combo.addItem(label, row["key"])
+            from .language import variable_label
+            for combo in (self.variable_combo,self.variable2_combo,self.color_combo):
+                variable_label(combo,label,row["key"])
         self.variable_combo.blockSignals(False)
         self.variable2_combo.blockSignals(False)
         self.color_combo.blockSignals(False)

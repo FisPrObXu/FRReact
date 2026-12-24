@@ -9,18 +9,93 @@ from PySide6.QtCore import Qt, QSignalBlocker
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QHBoxLayout, QHeaderView, QLabel, QMessageBox, QPlainTextEdit, QPushButton,
-    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from .registered_design import RegisteredDesign
+from .responsive import ControlStrip
+from .language import english
 from .job_settings import JobSettings
-from .authoring import cell, read_schedule, show_schedule, FactorValues, Numbers
+from .engine_settings import export_review, plain
+from ..core.chemistry import GEMS, summary as chemistry_summary
+from .authoring import cell, read_schedule, show_schedule, FactorValues, Numbers, number, text
 from ..core.geological_model import is_preparation
 from ..core.authoring import mpi_defaults
 from ..core.experiments import (
     MAX_VARIANTS, build_variants, factor_catalog, preview, request_from_variant,
 )
 from ..core.object_model import Experiment, Scenario, stable_id, utc_now
+
+
+class FactorTable(QTableWidget):
+    """Fill unused width until the user sizes the value column explicitly."""
+    def __init__(self):
+        super().__init__(0, 4)
+        self.setHorizontalHeaderLabels(["对比", "参数", "沿用值 / 已勾选的对比值", ""])
+        self.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.verticalHeader().hide()
+        self.verticalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        header = self.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.Interactive)
+        for col in (0, 3):
+            header.setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        # The delegate translates at paint time, after Qt measures the raw data.
+        labels = [factor.label for factor in factor_catalog().values()]
+        fm = self.fontMetrics()
+        self.setColumnWidth(1, max(fm.horizontalAdvance(s) for label in labels
+                                   for s in (label, english(label))) + 22)
+        self._fill_values = True
+        self._sizing = False
+        header.sectionResized.connect(self._column_resized)
+
+    def _column_resized(self, column, old, new):
+        if self._sizing:
+            return
+        if column == 2:
+            self._fill_values = False
+        else:
+            self._fit_values()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_values()
+
+    def _fit_values(self):
+        if not self._fill_values or self._sizing:
+            return
+        self._sizing = True
+        try:
+            available = self.viewport().width() - sum(self.columnWidth(i) for i in (0, 1, 3))
+            title = self.horizontalHeaderItem(2).text()
+            self.setColumnWidth(2, max(available, self.fontMetrics().horizontalAdvance(title) + 22))
+        finally:
+            self._sizing = False
+
+
+def stage_condition_readback(spec, stages=None):
+    """Per-stage °C/K and MPa/Pa/bar readback with explicit pressure semantics."""
+    stages = spec.get("stages") or [] if stages is None else stages
+    default_t = spec.get("temperature_C")
+    default_p = spec.get("pressure_Pa")
+    lines = []
+    for i, stage in enumerate(stages, 1):
+        t = stage.get("temperature_C", default_t)
+        p = stage.get("pressure_Pa", default_p)
+        inherited = []
+        if stage.get("temperature_C") is None:
+            inherited.append("温度继承模型")
+        if stage.get("pressure_Pa") is None:
+            inherited.append("压力继承模型")
+        suffix = ("（" + "、".join(inherited) + "）") if inherited else ""
+        if isinstance(t, (int, float)) and isinstance(p, (int, float)):
+            lines.append(
+                f"阶段 {i} {stage.get('fluid', '')}  {t:g} °C / {t + 273.15:.10g} K · "
+                f"{p / 1e6:g} MPa 绝压 / {p / 1e5:.10g} bar / {p:.12g} Pa{suffix}")
+        else:
+            lines.append(f"阶段 {i} {stage.get('fluid', '')}  温压待填写{suffix}")
+    lines.append("压力语义：地层绝压用于边界/阶段；热力学参考压为导出表头 P/T；"
+                 "水力驱动压差由边界/达西另算；孔容约束乘子 λ 单位 J/m³，不是压力输入。")
+    return "\n".join(lines)
 
 
 class ExperimentDesignerPage(QWidget):
@@ -44,8 +119,7 @@ class ExperimentDesignerPage(QWidget):
         header = QHBoxLayout()
         title = self.heading = QLabel("实验设计器")
         title.setStyleSheet("font-size:16px; font-weight:600;")
-        header.addWidget(title)
-        header.addStretch(1)
+        layout.addWidget(title)
         header.addWidget(QLabel("项目"))
         self.project_combo = QComboBox()
         self.project_combo.setMinimumWidth(170)
@@ -68,10 +142,31 @@ class ExperimentDesignerPage(QWidget):
         self.execute_check = QCheckBox("合成项目中直接运行沙盒求解器")
         self.execute_check.setChecked(True)
         header.addWidget(self.execute_check)
-        layout.addLayout(header)
+        layout.addWidget(ControlStrip(self, [header]))
 
+        line = QHBoxLayout()
+        self.chemistry_label = plain()
+        line.addWidget(self.chemistry_label, 1)
+        self.gem_schedule = QComboBox()
+        self.gem_schedule.addItem("模型阶段 · 可编辑", "history")
+        self.gem_schedule.addItem("四天 · 首段进液与初始水各两天", "short")
+        self.gem_schedule.addItem("55R · 四天 Low", "low")
+        self.gem_schedule.addItem("55R · 四天 High", "high")
+        self.gem_schedule.currentIndexChanged.connect(self._gem_changed)
+        line.addWidget(self.gem_schedule)
+        self.export_chemistry = QPushButton("导出化学配置…")
+        self.export_chemistry.clicked.connect(self._export_chemistry)
+        line.addWidget(self.export_chemistry)
+        layout.addLayout(line)
         self.registered = RegisteredDesign(self.context)
         layout.addWidget(self.registered, 1)
+        from .rm_ht_view import FrozenHistory
+        self.hydrothermal=FrozenHistory()
+        layout.addWidget(self.hydrothermal,1)
+        self.snapshot_button=QPushButton('设置快照…')
+        self.snapshot_button.hide()
+        self.snapshot_button.clicked.connect(self._snapshots)
+        layout.addWidget(self.snapshot_button)
         self.matrix = QWidget()
         layout.addWidget(self.matrix, 1)
         layout = QVBoxLayout(self.matrix)
@@ -82,39 +177,54 @@ class ExperimentDesignerPage(QWidget):
         actions = QHBoxLayout()
         self.schedule_title = QLabel("实验阶段")
         actions.addWidget(self.schedule_title)
+        self.gem_period = QComboBox()
+        self.gem_period.addItem("耦合步 · 自适应", None)
+        self.gem_period.setToolTip("固定间隔用于同供水量对照。保持每日输运子步数，每段须能整除，失败即停。")
+        self.gem_period.currentIndexChanged.connect(self._period_changed)
+        self.gem_period.hide()
+        actions.addWidget(self.gem_period)
         actions.addStretch()
+        self.stage_buttons = []
         for title, code in (("添加阶段", "add"), ("移除阶段", "remove"), ("上移", -1), ("下移", 1),
                             ("恢复模型设置", "reset")):
             button = QPushButton(title)
             button.clicked.connect(lambda _, action=code: self._change_schedule(action))
             actions.addWidget(button)
-        layout.addLayout(actions)
-        self.schedule = QTableWidget(0, 5)
-        self.schedule.setHorizontalHeaderLabels(["边界配方", "温度 °C", "历时", "输运步数", "单位"])
+            self.stage_buttons.append(button)
+        layout.addWidget(ControlStrip(self.matrix, [actions]))
+        self.schedule = QTableWidget(0, 7)
+        self.schedule.setHorizontalHeaderLabels(["边界配方", "温度 °C", "历时", "输运步数", "单位", "入口流量 m³/s", "绝压 MPa"])
         self.schedule.horizontalHeader().moveSection(4, 3)
         self.schedule.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        for j in (1, 2, 3):
+        for j in (1, 2, 3, 5):
             self.schedule.setItemDelegateForColumn(j, Numbers(self.schedule))
         self.schedule.setMaximumHeight(184)
         layout.addWidget(self.schedule)
-        body = QHBoxLayout()
+        self.gem_condition_readback = QLabel()
+        self.gem_condition_readback.setWordWrap(True)
+        self.gem_condition_readback.setStyleSheet("color:#4a5568;")
+        self.gem_condition_readback.hide()
+        layout.addWidget(self.gem_condition_readback)
+        self.matrix_splitter = body = QSplitter(Qt.Horizontal)
+        body.setChildrenCollapsible(False)
+        body.setHandleWidth(7)
+        body.setStyleSheet("QSplitter::handle:horizontal { background: palette(mid); "
+                           "margin: 0 2px; } QSplitter::handle:hover { background: palette(highlight); }")
         factors_box = QWidget()
         factors_layout = QVBoxLayout(factors_box)
         factors_layout.setContentsMargins(0, 0, 0, 0)
-        self.factor_table = QTableWidget(0, 4)
-        self.factor_table.setHorizontalHeaderLabels(["对比", "参数", "沿用值 / 已勾选的对比值", ""])
-        self.factor_table.setColumnWidth(0, 44)
-        self.factor_table.setColumnWidth(3, 64)
-        self.factor_table.verticalHeader().setVisible(False)
-        self.factor_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        self.factor_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        self.factor_table = FactorTable()
         factors_layout.addWidget(self.factor_table, 1)
+        self.gem_dose = QPlainTextEdit()
+        self.gem_dose.setReadOnly(True)
+        self.gem_dose.setPlaceholderText("生成方案后，在这里核对阶段供液量、水岩比、Mg 和继承条件。")
+        factors_layout.addWidget(self.gem_dose,1)
         self.build_button = QPushButton("生成方案并检查")
         self.build_button.setStyleSheet(
             "QPushButton{background:#2b6cb0;color:white;padding:6px;border-radius:4px;}")
         factors_layout.addWidget(self.build_button)
-        factors_box.setMinimumWidth(380)
-        body.addWidget(factors_box, 2)
+        factors_box.setMinimumWidth(260)
+        body.addWidget(factors_box)
 
         preview_box = QWidget()
         preview_layout = QVBoxLayout(preview_box)
@@ -129,8 +239,9 @@ class ExperimentDesignerPage(QWidget):
              "状态 / 问题"])
         self.preview_table.verticalHeader().setVisible(False)
         self.preview_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.preview_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        self.preview_table.horizontalHeader().setSectionResizeMode(7, QHeaderView.Stretch)
+        self.preview_table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.preview_table.setColumnWidth(0, 200)
+        self.preview_table.setColumnWidth(7, 210)
         preview_layout.addWidget(self.preview_table, 1)
         buttons = QHBoxLayout()
         self.export_button = QPushButton("保存输入 JSON")
@@ -139,17 +250,23 @@ class ExperimentDesignerPage(QWidget):
         buttons.addWidget(self.export_button)
         self.submit_button = QPushButton("登记计算请求")
         self.submit_button.setEnabled(False)
+        self.open_gem=QPushButton("打开原工单")
+        self.open_gem.hide()
+        self.open_gem.clicked.connect(lambda: self.context.open_tab("compute",{"run_id":self._existing_gem}))
         self.cancel_button = QPushButton("清空预览")
         self.delete_design = QPushButton("删除实验矩阵…")
         self.delete_design.hide()
         self.delete_design.clicked.connect(self._delete_matrix)
         buttons.addWidget(self.submit_button)
+        buttons.addWidget(self.open_gem)
         buttons.addWidget(self.cancel_button)
         buttons.addWidget(self.delete_design)
         buttons.addStretch(1)
-        preview_layout.addLayout(buttons)
-        body.addWidget(preview_box, 3)
-        layout.addLayout(body, 1)
+        preview_layout.addWidget(ControlStrip(preview_box, [buttons]))
+        preview_box.setMinimumWidth(240)
+        body.addWidget(preview_box)
+        body.setSizes([620, 380])
+        layout.addWidget(body, 1)
 
 
         self.schedule.itemChanged.connect(self._stage_changed)
@@ -225,7 +342,8 @@ class ExperimentDesignerPage(QWidget):
         self.entry = next((r for r in runs if json.loads(r["meta_json"] or "{}").get("campaign_role")=="geohistory"),None)
         if self.entry:
             self.revision_combo.setCurrentIndex(self.revision_combo.findData(self.entry["model_revision_id"]))
-        self.revision_combo.setEnabled(not self.entry)
+        self._campaign = self.entry
+        self.revision_combo.setEnabled(True)
         self.prepared = []
         if not self.entry:
             for i in range(self.revision_combo.count()):
@@ -247,10 +365,10 @@ class ExperimentDesignerPage(QWidget):
 
     def select_revision(self, revision_id):
         index = self.revision_combo.findData(revision_id)
-        if index < 0 and not self.entry:
+        if index < 0:
             self._reload_revisions()
             index = self.revision_combo.findData(revision_id)
-        if index >= 0 and not self.entry:
+        if index >= 0:
             self.revision_combo.setCurrentIndex(index)
             self.mode.setCurrentIndex(0)
 
@@ -286,10 +404,23 @@ class ExperimentDesignerPage(QWidget):
                                                 (scenario_id, experiment_id))
             self.summary.setText(label or "")
 
+    def _export_chemistry(self):
+        key = self.revision_combo.currentData()
+        if key and self.spec == self.context.project_service.model_spec(key):
+            spec = dict(self.spec, stages=read_schedule(self.schedule))
+            export_review(self, spec, key)
+        else:
+            self._revision_changed()
+            QMessageBox.information(self, "模型已更新", "请重新核对模型版本和阶段。")
+
     def _revision_changed(self):
+        self.gem_period.setCurrentIndex(0)
         self._saved_matrix = None
         self.delete_design.hide()
         revision_id = self.revision_combo.currentData()
+        self.entry = getattr(self,'_campaign',None)
+        if self.entry and self.entry['model_revision_id']!=revision_id:
+            self.entry = None
         self.spec = self.context.project_service.model_spec(revision_id) if revision_id else {}
         self.matching = [key for key in self.prepared
                          if self.revision_ct[key] == self.revision_ct.get(revision_id)]
@@ -298,10 +429,120 @@ class ExperimentDesignerPage(QWidget):
         self.mode.blockSignals(False)
         self.mode.setVisible(not self.entry and is_preparation(self.spec))
         self._display_design()
+        if self.spec.get('rm_ht'):
+            return
         if not self.entry:
             self._load_job()
-            show_schedule(self.schedule, self.spec, self._stage_changed)
+            if self.spec.get("chemistry_engine")==GEMS:
+                self._gem_changed()
+            else:
+                show_schedule(self.schedule, self.spec, self._stage_changed)
             self._reload_factors()
+
+    def _gem_changed(self, *_):
+        self.clear()
+        self.gem_period.setCurrentIndex(0)
+        self.gem_period.hide()
+        if self.spec.get('chemistry_engine')!=GEMS:
+            return
+        spec = self.spec
+        plan = spec.get('gem_ct') or {}
+        if plan and self.gem_schedule.currentData()=='history':
+            from geochemistry.v250 import gem_numerics
+            from geochemistry.v250.gem_redox import BASIS
+            if (plan.get('table',{}).get('balance_basis')==BASIS and
+                    plan.get('model',{}).get('numerics','strict')=='strict'):
+                if self.gem_period.count()==1:
+                    from ..core.gem_queue import period_label
+                    for seconds in gem_numerics.FIXED_PERIODS_S:
+                        self.gem_period.addItem(f"耦合步 · 固定 {period_label(seconds)}",seconds)
+                self.gem_period.show()
+        supplement = plan.get('model',{}).get('sample')=='55R'
+        for i in (2,3):
+            self.gem_schedule.model().item(i).setEnabled(supplement)
+        if not supplement and self.gem_schedule.currentIndex()>1:
+            self.gem_schedule.setCurrentIndex(1)
+        self.build_button.setEnabled(bool(plan))
+        if plan and self.gem_schedule.currentData()!='history':
+            from ..core.gem_queue import fixed_stages
+            try:
+                spec = dict(spec,stages=fixed_stages(spec,self.gem_schedule.currentData()))
+            except (ValueError, KeyError) as exc:
+                with QSignalBlocker(self.schedule):
+                    self.schedule.setRowCount(0)
+                self.gem_condition_readback.hide()
+                for button in self.stage_buttons:
+                    button.hide()
+                self.build_button.setEnabled(False)
+                self.summary.setText(f"请核对模型阶段与进液绑定。{exc}")
+                return
+        self._show_gem_stages(spec)
+
+    def _period_changed(self, *_):
+        self.clear()
+        fixed=self.gem_period.currentData() is not None
+        self.schedule.horizontalHeaderItem(3).setText("输运子步/天" if fixed else "输运步数")
+
+    def _update_gem_condition_readback(self, stages):
+        if not hasattr(self, "gem_condition_readback"):
+            return
+        if self.spec.get("chemistry_engine") != GEMS or not self.spec.get("gem_ct"):
+            self.gem_condition_readback.hide()
+            return
+        self.gem_condition_readback.setText(stage_condition_readback(self.spec, stages))
+        self.gem_condition_readback.show()
+
+    def _show_gem_stages(self,spec):
+        show_schedule(self.schedule,spec,self._stage_changed)
+        plan = spec.get('gem_ct')
+        editable = bool(plan and self.gem_schedule.currentData()=='history')
+        self.schedule.setEnabled(bool(plan))
+        rows=min(3,self.schedule.rowCount())
+        self.schedule.setMinimumHeight(min(self.schedule.maximumHeight(),
+            self.schedule.horizontalHeader().sizeHint().height()+2*self.schedule.frameWidth()
+            +sum(self.schedule.rowHeight(i) for i in range(rows))))
+        for button in self.stage_buttons:
+            button.setVisible(editable)
+        self._update_gem_condition_readback(spec.get('stages') or [])
+        if not plan:
+            return
+        q = plan['initial']['boundary']['inlet_flow_m3_s']
+        with QSignalBlocker(self.schedule):
+            for i,stage in enumerate(spec['stages']):
+                for col in (0,4):
+                    self.schedule.cellWidget(i,col).setEnabled(editable)
+                if not editable:
+                    self.schedule.item(i,2).setFlags(self.schedule.item(i,2).flags() & ~Qt.ItemIsEditable)
+                item = self.schedule.item(i,1)
+                if not editable:
+                    item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                if editable:
+                    from frreact_desktop.core import gem_source_registry as registry
+                    caps=plan['model'].get('source_capabilities')
+                    if caps is None and plan['table'].get('database')==registry.SUPCRTBL_DATABASE:
+                        caps=registry.supcrtbl_capabilities()
+                    window=registry.tp_window(caps) if isinstance(caps,dict) else None
+                    tip=(f"阶段允许 {window[0]:g}–{window[1]:g} °C、{window[2]/1e6:g}–{window[3]/1e6:g} MPa。"
+                         "生成方案时重建并回读各温压点。" if window
+                         else "该数据源未登记 CT 编译温压窗口。")
+                else:
+                    tip="四日方案沿用模型温压。"
+                item.setToolTip(tip)
+                self.schedule.setItem(i,3,cell(plan['steps'],False))
+                self.schedule.setItem(i,5,cell(stage.get('inlet_flow_m3_s',q),editable))
+                pressure=stage.get('pressure_Pa',plan['table']['P_Pa'])
+                self.schedule.setItem(i,6,cell(pressure/1e6 if pressure is not None else None,editable))
+                self.schedule.item(i,6).setToolTip(item.toolTip())
+
+    def _gem_stages(self):
+        if self.gem_schedule.currentData()!='history':
+            return None
+        stages = read_schedule(self.schedule)
+        for i,stage in enumerate(stages):
+            stage['inlet_flow_m3_s'] = number(text(self.schedule,i,5))
+            pressure=number(text(self.schedule,i,6))
+            stage['pressure_Pa']=pressure*1.e6 if pressure is not None else None
+        return stages
 
     def _load_job(self, settings=None):
         project = self.context.catalog.get_project(self.project_combo.currentData())
@@ -309,10 +550,65 @@ class ExperimentDesignerPage(QWidget):
         defaults = mpi_defaults(self.context.catalog, self.revision_combo.currentData(), self.spec)
         self.job.load(name, settings or defaults, research=bool(project and project["kind"] == "research"))
 
+    def _snapshots(self):
+        from .snapshot_dialog import snapshots
+        task=self.snapshot_button.property('task')
+        if task:
+            snapshots(self,task)
+
     def _display_design(self):
         self.clear()
+        self.snapshot_button.hide()
+        self.hydrothermal.hide()
+        if self.spec.get('rm_ht'):
+            for widget in (self.matrix,self.registered,self.export_chemistry,self.gem_schedule,
+                           self.history_button,self.execute_check):
+                widget.hide()
+            self.heading.setText('PhreeqcRM HT')
+            self.chemistry_label.setText(self.spec['name'])
+            self.hydrothermal.load(self.context.catalog,self.revision_combo.currentData(),self.spec)
+            from ..core.rm_ht_queue import SOLVER
+            task=self.context.catalog.scalar('SELECT id FROM runs WHERE solver=? AND model_revision_id=? ORDER BY created DESC LIMIT 1',
+                                             (SOLVER,self.revision_combo.currentData()))
+            self.snapshot_button.setProperty('task',task)
+            self.snapshot_button.setVisible(bool(task))
+            return
         draft = is_preparation(self.spec) and self.mode.currentData()=="history"
         history = bool(self.entry or draft)
+        try:
+            caption = chemistry_summary(self.spec)
+        except ValueError as exc:
+            caption = str(exc)
+        gem = self.spec.get("chemistry_engine") == GEMS
+        if not gem:
+            self.gem_period.hide()
+        self.gem_schedule.setVisible(gem)
+        self.factor_table.setVisible(not gem)
+        self.gem_dose.setVisible(gem)
+        self.job.setVisible(not gem)
+        self.schedule.setEnabled(not gem)
+        if not gem:
+            self.schedule.setMinimumHeight(0)
+        # The chemistry banner already identifies the GEMS solver. Keep the
+        # specimen and registry status readable on a laptop with both docks.
+        self.preview_table.setColumnHidden(2,gem)
+        self.preview_table.setColumnHidden(6,gem or bool(self.spec.get('ct_source')))
+        for j in (5,6):
+            self.schedule.setColumnHidden(j,not gem)
+        for button in self.stage_buttons:
+            button.setVisible(not gem)
+        self.build_button.setEnabled(not gem or bool(self.spec.get("gem_ct")))
+        if gem:
+            caption += "  ·  " + str(self.spec.get("transport_backend") or "待指定输运")
+            plan = self.spec.get("gem_ct")
+            if plan:
+                boundary = plan['initial']['boundary']
+                caption += (f"  ·  {plan['model'].get('ranks','?')} MPI · {boundary.get('inlet','?')} → "
+                            f"{boundary.get('outlet','?')} · 换液继承两水域及岩体，按阶段生成温压体系")
+            else:
+                caption += "  ·  待生成 CT 体系"
+        self.chemistry_label.setText(caption if self.spec else "")
+        self.export_chemistry.setVisible(bool(self.spec and not history))
         self.heading.setText("实验设计器 · " + ("正式方案" if self.entry else "待登记方案" if draft else "实验阶段与对比参数"))
         self.history_button.setVisible(bool(self.matching) and not history and not is_preparation(self.spec))
         self.matrix.setVisible(not history)
@@ -343,6 +639,8 @@ class ExperimentDesignerPage(QWidget):
         stages = read_schedule(self.schedule)
         ct = self.spec.get("ct_source")
         for key, factor in catalog.items():
+            if key == "database" and self.spec.get("chemistry_engine") == GEMS:
+                continue
             if ct and key in ("rock", "inventory"):
                 continue
             values = factor.values
@@ -433,6 +731,7 @@ class ExperimentDesignerPage(QWidget):
         if any(self.schedule.item(i, 1) is None for i in range(self.schedule.rowCount())):
             return
         stages = read_schedule(self.schedule)
+        self._update_gem_condition_readback(stages)
         self.schedule_title.setText(self.base_heading if stages == self.spec.get("stages")
                                     else "实验阶段 · 本次已修改")
         for i in range(self.factor_table.rowCount()):
@@ -444,7 +743,10 @@ class ExperimentDesignerPage(QWidget):
                     self._put_values(i, [[str(s.get(field, "")) for s in stages]] if stages else [])
 
     def _change_schedule(self, action):
-        stages = read_schedule(self.schedule)
+        gem = self.spec.get("chemistry_engine")==GEMS
+        stages = self._gem_stages() if gem else read_schedule(self.schedule)
+        if stages is None:
+            return
         i = self.schedule.currentRow()
         if action == "add":
             stages.append(dict(stages[i]) if stages else dict(fluid="", temperature_C=None, duration_s=None))
@@ -455,8 +757,14 @@ class ExperimentDesignerPage(QWidget):
             stages.insert(i + action, stages.pop(i))
             i += action
         elif action == "reset":
+            self.gem_period.setCurrentIndex(0)
             stages = self.spec.get("stages", [])
         else:
+            return
+        if gem:
+            self._show_gem_stages(self.spec | {"stages": stages})
+            self._stage_changed()
+            self.schedule.setCurrentCell(min(i,len(stages)-1),0)
             return
         show_schedule(self.schedule, self.spec | {"stages": stages}, self._stage_changed)
         self._stage_changed()
@@ -470,6 +778,17 @@ class ExperimentDesignerPage(QWidget):
         self.clear()
 
     def _export_inputs(self):
+        if self._gem_input:
+            from PySide6.QtWidgets import QFileDialog
+            from ..core.geo_request import encode
+            path,_ = QFileDialog.getSaveFileName(self,"保存原生 CT 工单","gem-ct.json","JSON (*.json)")
+            if path:
+                try:
+                    with open(path,"xb") as f:
+                        f.write(encode(self._gem_input))
+                except OSError as exc:
+                    QMessageBox.warning(self,"保存输入",str(exc))
+            return
         if not self._preview:
             return
         try:
@@ -517,7 +836,118 @@ class ExperimentDesignerPage(QWidget):
                 factors[key] = values
         return factors
 
+    @staticmethod
+    def _dose_preview(doc):
+        plan = doc['plan']
+        dry = plan['initial']['dry_kg']
+        area = plan['model']['area_m2']
+        pore = plan['volume']['projected_pore_m3']
+        from geochemistry.v250 import gem_design as gd
+        mass = gd.water_species(plan['table'])['mass_kg_mol']
+        initial = gd.initial_water_key(plan['model'],plan['waters'])
+        lines = [f"{plan['model']['specimen']}  ·  {doc['revision']}",
+                 f"初始水 {initial}  ·  先独立平衡，再按阶段连续供液",
+                 f"投影孔容 {pore*1e9:.5g} μL  ·  初始干岩 {dry*1e6:.5g} mg"]
+        fixed=plan.get('coupling_clock')
+        if fixed:
+            from ..core.gem_queue import period_label
+            lines.append(f"固定耦合步 {period_label(fixed['interval_s'])}  ·  每步 {fixed['transport_substeps']} 个输运子步  ·  失败即停")
+        else:
+            lines.append(f"自适应耦合步  ·  每步 {plan['steps']} 个输运子步")
+        for stage in doc['schedule']:
+            q = stage.get('inlet_flow_m3_s',plan['initial']['boundary']['inlet_flow_m3_s'])
+            selected=plan.get('points',{}).get(stage.get('point'),plan)
+            w = selected['waters'][stage['bath']]
+            point=selected['table']
+            digest=selected['template']['binding']['sha256'] if 'point' in stage else plan['model']['system']
+            volume = q*(stage['end_s']-stage['start_s'])
+            dose = volume/w['solution_m3']
+            magnesium = w['inventory'].get('Mg')
+            mg_text = "未配置" if magnesium is None else f"{magnesium*dose:.6g} mol"
+            lines.extend(["",f"{stage['bath']}  ·  累计至 {stage['end_s']/86400:g} 天  ·  入口 pH {w['pH']:.3f}",
+                          f"{point['T_K']-273.15:g} °C  ·  {point['P_Pa']/1e6:g} MPa  ·  体系 {digest[:16]}",
+                          f"Darcy 通量 {q/area:.6g} m/s  ·  供液 {volume:.6g} m³",
+                          f"{volume/pore:.6g} PV  ·  水岩比 {dose*w['free_water_mol']*mass/dry:.6g} kg/kg",
+                          "Mg 输入 "+mg_text])
+            if fixed:
+                count=int((stage['end_s']-stage['start_s'])/fixed['interval_s'])
+                lines.append(f"{count} 次耦合  ·  共 {count*fixed['transport_substeps']} 个输运子步")
+        lines.extend(["","PV 按预平衡前投影孔容。水岩比按进液自由水和初始干岩质量。以上为计划剂量，压力储水交换另计。"])
+        return "\n".join(lines)
+
+    def restore_gem(self,run_id):
+        if self.spec.get('rm_ht'):
+            from ..core.rm_ht_queue import registered
+            if registered(self.context.catalog,run_id)['revision']!=self.revision_combo.currentData():
+                raise ValueError("未找到原工单的模型修订和项目")
+            self._display_design()
+            return
+        from ..core import gem_queue
+        self.clear()
+        doc=gem_queue.registered(self.context.catalog,run_id)
+        if (self.revision_combo.currentData()!=doc['revision'] or
+                self.project_combo.currentData()!=doc['project_id']):
+            raise ValueError("未找到原工单的模型修订和项目")
+        self.gem_schedule.setCurrentIndex(self.gem_schedule.findData(doc['kind']))
+        plan=doc['plan']
+        period=plan.get('coupling_clock',{}).get('interval_s')
+        idx=self.gem_period.findData(period) if period else 0
+        if idx<0:
+            raise ValueError("无法识别已登记的固定耦合步")
+        self.gem_period.setCurrentIndex(idx)
+        stages=[dict(fluid=s['bath'],duration_s=s['end_s']-s['start_s'],
+                     temperature_C=s.get('temperature_C',self.spec['temperature_C']),
+                     pressure_Pa=s.get('pressure_Pa',self.spec['pressure_Pa']),
+                     inlet_flow_m3_s=s.get('inlet_flow_m3_s',plan['initial']['boundary']['inlet_flow_m3_s']),
+                     transport_steps=plan['steps']) for s in doc['schedule']]
+        self._show_gem_stages(dict(self.spec,stages=stages))
+        self.schedule_title.setText('已登记实验 · '+run_id)
+        self._display_gem_request(doc,gem_queue.fingerprint(doc))
+
+    def _display_gem_request(self,doc,key):
+        from ..core import gem_queue
+        existing=gem_queue.existing_run(self.context.catalog,doc)
+        self._gem_input = doc
+        self._existing_gem=existing
+        self.open_gem.setVisible(bool(existing))
+        plan = doc['plan']
+        self.preview_table.setRowCount(1)
+        model = plan['model']
+        source = gem_queue.source_spec(plan)
+        grid = '×'.join(map(str,reversed(model['shape_zyx'])))
+        for i,value in enumerate((model['specimen'],source.get('name') or source['id'],'PETSc · MPI · GEMS3K',grid,
+                ' → '.join(s['bath'] for s in doc['schedule']),existing or '独立 A0','—','已登记' if existing else '通过')):
+            self.preview_table.setItem(0,i,cell(value,False))
+            self.preview_table.item(0,i).setToolTip(str(value))
+        base_q = plan['initial']['boundary']['inlet_flow_m3_s']
+        rates = ' → '.join(f"{s['bath']} {s.get('inlet_flow_m3_s',base_q):.6g}" for s in doc['schedule'])
+        self.summary.setText(f"工单 {key[:16]}   ·   {model['ranks']} MPI   ·   A0 {plan['table']['P_Pa']/1e6:g} MPa   ·   "
+            f"{plan['table']['T_K']-273.15:g} °C   ·   {rates} m³/s")
+        self.gem_dose.setPlainText(self._dose_preview(doc))
+        if existing:
+            old=self.context.catalog.get_run(existing)
+            if old['identity_hash']!=key:
+                self.summary.setText(f"相同计算输入已登记 · {existing} · {old['status']}\n"
+                                     f"原项目 {old['project_id']} · 原修订 {old['model_revision_id']}，保留原绑定")
+        self.submit_button.setEnabled(not existing)
+        self.export_button.setEnabled(True)
+
     def build_preview(self) -> None:
+        if self.spec.get('rm_ht'):
+            return
+        if self.spec.get("chemistry_engine") == GEMS:
+            self.clear()
+            if not self.spec.get('gem_ct'):
+                return
+            from ..core import gem_queue
+            try:
+                doc = gem_queue.prepare(self.context.catalog,self.revision_combo.currentData(),self.gem_schedule.currentData(),
+                                        stages=self._gem_stages(),period_s=self.gem_period.currentData())
+                key = gem_queue.fingerprint(doc)
+                self._display_gem_request(doc,key)
+            except (OSError,RuntimeError,ValueError,TypeError,KeyError) as exc:
+                self.summary.setText(str(exc))
+            return
         if not self.registered.isHidden():
             return
         if not self.revision_combo.currentData():
@@ -657,6 +1087,23 @@ class ExperimentDesignerPage(QWidget):
 
     # -------------------------------------------------------------- submission
     def submit(self) -> None:
+        if self.spec.get('rm_ht'):
+            return
+        if self.spec.get("chemistry_engine") == GEMS:
+            from ..core import gem_queue
+            if not self._gem_input:
+                return
+            try:
+                rid,kind = self.revision_combo.currentData(),self.gem_schedule.currentData()
+                run = gem_queue.submit(self.context.catalog,rid,kind,stages=self._gem_stages(),
+                                       expected=self._gem_input,period_s=self.gem_period.currentData())
+                self.context.changed()
+                self.submit_button.setEnabled(False)
+                self.summary.setText("已登记 "+run)
+                gem_queue.wake()
+            except (ValueError,OSError,RuntimeError) as exc:
+                QMessageBox.warning(self,"计算调度",str(exc))
+            return
         if not self.registered.isHidden() or not self._preview or not self._variants:
             return
         runnable = [row for row in self._preview.rows if row.approved]
@@ -746,6 +1193,10 @@ class ExperimentDesignerPage(QWidget):
                       detail=f"运行 {run_id}")
 
     def clear(self, *_) -> None:
+        self._gem_input = None
+        self._existing_gem = ''
+        self.open_gem.hide()
+        self.gem_dose.clear()
         self._generation += 1
         self.export_button.setEnabled(False)
         self.preview_table.setRowCount(0)

@@ -54,7 +54,12 @@ class SharedBodyCapacity:
                                   None if self.price_hint is None else self.price_hint[start:end])
 
     def balance(self, returned):
-        change = returned - self.stock
+        return self.balance_delta(returned - self.stock)
+
+    def balance_delta(self, change):
+        """Use the original reaction extents, before adding the unexposed pool."""
+        if change.shape!=self.stock.shape or not np.isfinite(change).all() or np.any(change < -self.stock):
+            raise ValueError('Invalid shared reaction extent')
         removed = np.divide(np.maximum(-change, 0.), self.stock, out=np.zeros_like(change), where=self.stock > 0.)
         released = np.einsum('ncp,np->nc', self.dissolution, removed)
         occupied = np.einsum('ncp,np->nc', self.precipitate, np.maximum(change, 0.) * self.molar_volume)

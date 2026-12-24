@@ -29,7 +29,15 @@ class DatabaseManagerPage(QWidget):
         title = QLabel("数据库管理器 · 热力学数据库")
         title.setStyleSheet("font-size:16px; font-weight:600;")
         header.addWidget(title)
+        self.engine = QComboBox()
+        self.engine.addItems(["PhreeqcRM", "GEMS3K"])
+        header.addWidget(self.engine)
         header.addStretch(1)
+        self.design_chemistry = QPushButton("选择数据库 · 独立化学建模…")
+        self.design_chemistry.clicked.connect(self._open_chemistry)
+        header.addWidget(self.design_chemistry)
+        self.open_model = QPushButton("返回模型编辑器")
+        header.addWidget(self.open_model)
         self.register_button = QPushButton("登记数据库文件…")
         self.compare_button = QPushButton("对比所选数据库")
         self.compat_button = QPushButton("与当前模型做相容性检查")
@@ -51,18 +59,39 @@ class DatabaseManagerPage(QWidget):
         right = QWidget()
         right_layout = QVBoxLayout(right)
         right_layout.setContentsMargins(0, 0, 0, 0)
+        self.gem_table = QTableWidget(0,6)
+        self.gem_table.setHorizontalHeaderLabels(["用途","数据源或体系","组分","物种","相","摘要"])
+        self.gem_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.gem_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.gem_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.gem_table.verticalHeader().hide()
+        self.gem_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        splitter.insertWidget(1,self.gem_table)
+        self.gem_table.hide()
         self.detail = QPlainTextEdit()
         self.detail.setReadOnly(True)
         self.detail.setPlaceholderText("选择数据库查看元素、物种与矿物相清单。")
         right_layout.addWidget(self.detail, 1)
         model_row = QHBoxLayout()
-        model_row.addWidget(QLabel("检查模型版本"))
+        model_row.addWidget(QLabel("模型修订"))
         self.revision_combo = QComboBox()
+        self.revision_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.revision_combo.setMinimumContentsLength(10)
         model_row.addWidget(self.revision_combo, 1)
         right_layout.addLayout(model_row)
         splitter.addWidget(right)
-        splitter.setSizes([700, 420])
+        self.splitter = splitter
+        splitter.setSizes([600,0,420])
         layout.addWidget(splitter, 1)
+        ht_row = QHBoxLayout()
+        self.continuous_button = QPushButton("连续温压库…")
+        self.continuous_button.clicked.connect(self._open_continuous)
+        ht_row.addWidget(self.continuous_button)
+        self.hot_button = QPushButton("高温定点库…")
+        self.hot_button.clicked.connect(self._open_tables)
+        ht_row.addWidget(self.hot_button)
+        ht_row.addStretch()
+        layout.addLayout(ht_row)
 
 
         self.register_button.clicked.connect(self._register)
@@ -70,11 +99,77 @@ class DatabaseManagerPage(QWidget):
         self.compat_button.clicked.connect(self._check_compatibility)
         self.table.itemSelectionChanged.connect(self._show_detail)
         self.context.projectChanged.connect(lambda _: self._reload_revisions())
-        self._reload_revisions()
+        self.engine.currentIndexChanged.connect(self.refresh)
+        self.revision_combo.currentIndexChanged.connect(self._show_systems)
+        self.gem_table.itemSelectionChanged.connect(self._system_detail)
+        self.open_model.clicked.connect(self._edit_model)
+
+    def _open_continuous(self):
+        from .continuous_ht import ContinuousDialog
+        dialog = ContinuousDialog(next(iter(self.selected_ids()), None), self)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def _open_tables(self):
+        from .high_temperature import HighTemperatureDialog
+        dialog = HighTemperatureDialog(self)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def _open_chemistry(self):
+        from .gem_source_picker import GemSourcePicker
+        dialog = GemSourcePicker(self, chemistry_only=True)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def _edit_model(self):
+        rid=self.revision_combo.currentData()
+        if rid:
+            self.context.open_tab("model",{"revision_id":rid})
+
+    def _show_systems(self):
+        if self.engine.currentText()!="GEMS3K":
+            return
+        from ..core.gem_catalogue import inventory
+        rid=self.revision_combo.currentData()
+        self.open_model.setEnabled(bool(rid))
+        self.gem_table.setRowCount(0)
+        self.detail.clear()
+        if not rid:
+            self.detail.setPlainText("点击上方“选择数据库 · 独立化学建模…”即可新建或重开化学草稿，无需 CT 项目。")
+            return
+        try:
+            records=list(inventory(self.context.project_service.model_spec(str(rid))))
+        except (KeyError,TypeError,ValueError,OSError) as exc:
+            self.detail.setPlainText(f"模型修订 {rid} 缺少可用的体系信息。{exc}")
+            return
+        self.gem_table.setRowCount(len(records))
+        for i,(values,detail) in enumerate(records):
+            for j,value in enumerate(values):
+                item=QTableWidgetItem(str(value))
+                item.setToolTip(str(value))
+                if not j:
+                    item.setData(Qt.UserRole,"\n".join(detail))
+                self.gem_table.setItem(i,j,item)
+        self.gem_table.selectRow(0)
+
+    def _system_detail(self):
+        item=self.gem_table.item(self.gem_table.currentRow(),0)
+        if item and self.engine.currentText()=="GEMS3K":
+            self.detail.setPlainText(item.data(Qt.UserRole))
 
     # ------------------------------------------------------------------ data
     def refresh(self) -> None:
-        rows = self.context.database_manager.list()
+        gem=self.engine.currentText()=="GEMS3K"
+        for w in (self.register_button,self.compare_button,self.compat_button,self.table,self.hot_button,
+                  self.continuous_button):
+            w.setVisible(not gem)
+        self.open_model.setVisible(gem)
+        self.design_chemistry.setVisible(gem)
+        self.gem_table.setVisible(gem)
+        self.splitter.setSizes([0,550,465] if gem else [600,0,420])
+        self.detail.clear()
+        rows = [] if gem else self.context.database_manager.list()
         self.table.setRowCount(0)
         for row in rows:
             index = self.table.rowCount()
@@ -94,15 +189,23 @@ class DatabaseManagerPage(QWidget):
 
     def _reload_revisions(self) -> None:
         current = self.revision_combo.currentData()
+        self.revision_combo.blockSignals(True)
         self.revision_combo.clear()
         for project in self.context.catalog.list_projects():
             for revision in self.context.project_service.list_revisions(project["id"]):
+                spec=revision["spec"]
+                engine=spec.get("chemistry_engine","PhreeqcRM")
+                if engine!=self.engine.currentText():
+                    continue
                 self.revision_combo.addItem(
-                    f"{project['title'] or project['name']} · {revision['name']}", revision["id"])
+                    f"{project['title'] or project['name']} · {revision['name']} · {revision['title'] or revision['id']}", revision["id"])
         if current:
             index = self.revision_combo.findData(current)
             if index >= 0:
                 self.revision_combo.setCurrentIndex(index)
+
+        self.revision_combo.blockSignals(False)
+        self._show_systems()
 
     def selected_ids(self) -> list[str]:
         ids = []
@@ -135,10 +238,15 @@ class DatabaseManagerPage(QWidget):
             f"矿物相（{len(database['minerals'])}）前 120 个：",
             "  " + "、".join(database["minerals"][:120]),
         ]
+        from frreact_core.geochemistry.continuous_ht import PRIMARY, PARENTS
+        if ids[0] in (PRIMARY, *PARENTS):
+            from .continuous_ht import description
+            lines[:0] = [description(ids[0]), ""]
         self.detail.setPlainText("\n".join(lines))
 
     # ---------------------------------------------------------------- actions
     def _register(self) -> None:
+        self.engine.setCurrentIndex(0)
         path, _ = QFileDialog.getOpenFileName(
             self, "登记 PHREEQC 兼容数据库", "", "数据库文件 (*.dat *.db *.txt);;所有文件 (*)")
         if not path:
@@ -199,6 +307,10 @@ class DatabaseManagerPage(QWidget):
                 + "\n\n计算预检将阻止使用该数据库运行模型。")
 
     def select_database(self, database_id: str) -> None:
+        if database_id=="gem-systems":
+            self.engine.setCurrentText("GEMS3K")
+            return
+        self.engine.setCurrentText("PhreeqcRM")
         for row in range(self.table.rowCount()):
             item = self.table.item(row, 0)
             if item and item.data(Qt.UserRole) == database_id:

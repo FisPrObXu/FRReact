@@ -5,6 +5,8 @@ import numpy as np
 from mpi4py import MPI
 from scipy.sparse import csr_matrix
 
+from .transport_diagnostics import ComponentDiagnostics
+
 
 class NeighborRows:
     """Exchange the remote concentration rows needed for the local residual."""
@@ -61,7 +63,8 @@ def integrate(world, option, parts):
         worst_norm = 0.
         reasons = {}
         iterations = 0
-        rhs_time = solve_time = check_time = 0.
+        rhs_time = solve_time = check_time = diagnostic_time = 0.
+        diagnostics = ComponentDiagnostics(comm, x, volume, addition, discharge, steps)
         for _ in range(steps):
             start = perf_counter()
             rhs = volume[:,None]*x+addition
@@ -73,6 +76,7 @@ def integrate(world, option, parts):
             start = perf_counter()
             world.ksp.matSolve(b,solution)
             reason = int(world.ksp.getConvergedReason())
+            previous = x
             x = solution.getDenseArray()*amplitudes
             iterations = max(iterations,world.ksp.getIterationNumber())
             reasons[str(reason)] = reasons.get(str(reason),0)+count
@@ -83,24 +87,26 @@ def integrate(world, option, parts):
             scale = absolute @ np.abs(neighbors)+np.abs(rhs)
             ratio = np.abs(residual)/np.maximum(scale,1e-300)
             valid = reason>0 and np.isfinite(x).all() and np.isfinite(ratio).all()
-            maxima[:] = (float(ratio.max()) if valid else np.inf, np.max(np.abs(residual)))
-            comm.Allreduce(maxima,global_max,op=MPI.MAX)
-            if global_max[0]>1e-9:
-                row,col = np.unravel_index(np.argmax(ratio),ratio.shape)
-                local = (maxima[0],boundaries[world.rank]+int(row),int(col),reason)
-                defect,index,component,why = max(comm.allgather(local))
-                raise ValueError(f'Implicit transport residual {defect:.3g} at row {index}, component {component}, KSP {why}')
-            local_norms = np.stack((np.sum(residual*residual,axis=0),np.sum(rhs*rhs,axis=0)))
-            comm.Allreduce(local_norms,totals,op=MPI.SUM)
-            norm = np.sqrt(totals[0])/np.maximum(np.sqrt(totals[1]),1e-300)
-            worst_ratio=max(worst_ratio,global_max[0])
-            worst_inf=max(worst_inf,global_max[1])
-            worst_norm=max(worst_norm,norm.max())
+            check_start = perf_counter()
+            step_diag = diagnostics.update(previous, x, rhs, residual, ratio, addition, h, valid=valid)
+            diagnostic_time += perf_counter()-check_start
+            defect = float(np.max(step_diag['scaled_defect']))
+            worst_ratio=max(worst_ratio,defect)
+            worst_inf=max(worst_inf,float(np.max(step_diag['residual_abs_max'])))
+            worst_norm=max(worst_norm,float(np.max(step_diag['residual_relative'])))
+            if defect>1e-9:
+                local_scaled = np.max(ratio,axis=0) if valid else np.full(count,np.inf)
+                row,col = np.unravel_index(np.argmax(ratio),ratio.shape) if valid else (0,0)
+                local = (float(np.max(local_scaled)),boundaries[world.rank]+int(row),int(col),reason)
+                defect_value,index,component,why = max(comm.allgather(local))
+                raise ValueError(f'Implicit transport residual {defect_value:.3g} at row {index}, component {component}, KSP {why}')
             exported += h*(discharge @ x)
             check_time += perf_counter()-start
-        return dict(x=x,exported=exported,scaled_defect=worst_ratio,inf=worst_inf,
-                    norm=worst_norm,reasons=reasons,iterations=iterations,
-                    rhs_s=rhs_time,solve_s=solve_time,check_s=check_time)
+        result = dict(x=x,exported=exported,scaled_defect=worst_ratio,inf=worst_inf,
+                      norm=worst_norm,reasons=reasons,iterations=iterations,
+                      rhs_s=rhs_time,solve_s=solve_time,check_s=check_time)
+        result.update(diagnostics.finish(x))
+        return result
     finally:
         solution.destroy()
         b.destroy()

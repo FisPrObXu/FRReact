@@ -147,7 +147,7 @@ def runs_csv(rows: list[Any]) -> str:
                      "field_sets", "created", "source"])
     for row in rows:
         writer.writerow([
-            row["id"], row["title"], row["status"], row["kind"], row["project_id"],
+            row["id"], row["title"] or row["name"], row["status"], row["kind"], row["project_id"],
             row["sample_id"], row["scenario_id"], row["grid"], row["database_id"],
             row["accepted_s"], row["field_set_count"], row["created"], row["source"],
         ])

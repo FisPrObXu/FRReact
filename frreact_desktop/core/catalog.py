@@ -362,7 +362,8 @@ class Catalog:
         row.append(_json(run.params))
         row.append(_json(run.meta if hasattr(run, "meta") else {}))
         placeholders = ",".join("?" for _ in RUN_COLUMNS)
-        updates = ",".join(f"{c}=excluded.{c}" for c in RUN_COLUMNS if c != "id")
+        # Rescans may reconstruct a Run with a fresh timestamp. Keep the first registration.
+        updates = ",".join(f"{c}=excluded.{c}" for c in RUN_COLUMNS if c not in ("id", "created"))
         self.execute(
             f"INSERT INTO runs({','.join(RUN_COLUMNS)},params_json,meta_json)"
             f" VALUES({placeholders},?,?) ON CONFLICT(id) DO UPDATE SET {updates},"

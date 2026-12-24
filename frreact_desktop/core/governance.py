@@ -310,6 +310,29 @@ class ComputeService:
             checks.append(Check("model", "模型版本", "fail", "所选模型版本不存在"))
 
         spec = (revision or {}).get("spec") or {}
+        from .chemistry import PHREEQC, engine
+        try:
+            if engine(spec) != engine(spec | request.spec):
+                raise ValueError("切换引擎必须另存模型版本")
+            if engine(spec) != PHREEQC:
+                from . import gem_queue
+                if not spec.get("gem_ct") or request.solver != gem_queue.SOLVER:
+                    raise ValueError("请在实验设计器绑定 GEMS3K 原生体系与 CT 工单")
+                if request.parent_checkpoint or request.parent_run_id or request.database_id or request.grid!=25:
+                    raise ValueError("GEMS3K 须从本修订独立 A0 出发")
+                if request.spec and request.spec!=spec or request.stages and request.stages!=spec["stages"]:
+                    raise ValueError("请先保存新的模型修订")
+                doc = gem_queue.prepare(self.catalog,request.model_revision_id,request.purpose or "history")
+                report.identity_hash = gem_queue.fingerprint(doc)
+                report.reusable_run_id = gem_queue.existing_run(self.catalog,doc)
+                report.duplicate = bool(report.reusable_run_id)
+                report.estimated_cores = 30
+                report.approved = not report.failures and not report.duplicate
+                checks.append(Check("chemistry_engine","化学引擎","ok",gem_queue.SOLVER))
+                return report
+        except ValueError as exc:
+            checks.append(Check("chemistry_engine", "化学引擎", "fail", str(exc)))
+            return report
         if project and project["kind"] == "research" and spec.get("authoring_mode") == "ct-conditioned":
             from .model_inputs import review_model_inputs
 
@@ -322,6 +345,19 @@ class ComputeService:
             ct = actual.get("ct_source") or {}
             if request.sample_id and ct.get("sample_id") != request.sample_id:
                 checks.append(Check("sample", "样品", "fail", "样品与 CT 绑定不一致"))
+            from .experiment_queue import spatial_experiment
+            if spatial_experiment(actual) and not report.failures:
+                from zipfile import BadZipFile
+                from ..tools.ct_experiment import preflight_capacity
+                try:
+                    field = self.catalog.get_field_set(ct["field_set_id"])
+                    if not field:
+                        raise ValueError("缺少绑定的 CT 标签场")
+                    message = preflight_capacity(actual, json.loads(field["meta_json"]))
+                except (OSError, ValueError, KeyError, TypeError, IndexError, BadZipFile) as exc:
+                    checks.append(Check("ct_capacity", "逐格共享孔容", "fail", str(exc)))
+                else:
+                    checks.append(Check("ct_capacity", "逐格共享孔容", "ok", message))
             if "solutions" in actual:
                 from copy import deepcopy
                 from .authoring import derive
@@ -349,9 +385,13 @@ class ComputeService:
             checks.append(Check("stages", "流体历史", "ok",
                                 " → ".join(str(s.get("fluid", "?")) for s in stages)))
 
+        from .databases import requires_ht_adapter
         database = self.database(request.database_id)
         if not database:
             checks.append(Check("database", "热力学数据库", "fail", "未选择或未登记数据库"))
+        elif requires_ht_adapter(request.database_id):
+            checks.append(Check("database", "热力学数据库", "fail",
+                                "请在数据库管理器的连续温压库中生成高温输入"))
         else:
             checks.append(Check("database", "热力学数据库", "ok",
                                 f"{database.get('name')} · SHA-256 {str(database.get('sha256'))[:12]}…"))
@@ -565,6 +605,12 @@ class ComputeService:
                                     reason="预检未通过：" + "；".join(
                                         c.label + " " + c.message for c in report.failures),
                                     preflight=report)
+        from . import gem_queue
+        if request.solver==gem_queue.SOLVER:
+            run_id=gem_queue.submit(self.catalog,request.model_revision_id,request.purpose or "history")
+            if execute:
+                gem_queue.wake()
+            return SubmissionResult(True,run_id=run_id,identity_hash=report.identity_hash,preflight=report)
         try:
             archived = self.archive_input(request)
         except (OSError, ValueError) as error:

@@ -12,6 +12,7 @@ import numpy as np
 from geochemistry.rc3.reaction import Scaling
 
 from . import class_precipitation, failure_evidence, finite_phase_model, reaction_partitions
+from .gem_system import GEMS, PHREEQC, engine
 from .pending_feed_state import advance_materialized, bind_native_solution, solution_activity_guess, solve_bound_feed
 
 
@@ -36,15 +37,50 @@ class ReactionWorker:
         self.reversible=None
         self.coupling_states={}
         self.activity_guess=None
+        self.gem_mapping=None
+
+    def exchange_adapter(self, model, spec, revision):
+        from .exchange_reaction import GemExchange, RmExchange
+        factory = {GEMS: GemExchange, PHREEQC: RmExchange}
+        return factory[engine(spec)](self, model, spec, revision)
+
+    def load_system(self, config):
+        """Inspect a GEMS3K system on the owning rank without advancing a cell."""
+        if self.engine is not None:
+            raise ValueError('Chemistry worker is already initialized')
+        if (engine(config) != GEMS or 'gem_system' not in config or
+                set(config) - {'chemistry_engine', 'gem_system', 'resolved_phases'}):
+            raise ValueError('Expected an isolated GEMS3K binding')
+        from .gem_node import GemNode
+        from .gem_mapping import validate
+        mapping = validate(config['gem_system'], config['resolved_phases']) if 'resolved_phases' in config else None
+        self.engine = GemNode(config['gem_system'])
+        if mapping is not None:
+            self.engine.identity["phase_map_sha256"] = mapping["sha256"]
+        self.gem_mapping = mapping
+        from copy import deepcopy
+        return dict(deepcopy(self.engine.identity), rank=self.rank, communicator_size=self.communicator_size)
+
+    def gem_codec(self, revision_sha256, *, scope):
+        from .gem_checkpoint import GemCheckpointCodec
+        if self.gem_mapping is None:
+            raise ValueError('GEMS3K requires a verified phase mapping record')
+        if scope == "chemistry" and (self.gem_mapping["unresolved"] or not self.gem_mapping["mapped"]):
+            raise ValueError("实际化学状态需要完整的矿物映射")
+        return GemCheckpointCodec(self.engine, revision_sha256, scope=scope)
 
     def initialize(self, config, stock, bulk, water):
         if self.engine is not None:
             raise ValueError('Chemistry worker is already initialized')
+        if engine(config, legacy={"phases","recipes","initial","database_id"} <= config.keys()) != PHREEQC:
+            raise ValueError('GEMS3K requires its own component and finite-inventory mapping')
+        config = dict(config)
+        config.pop('chemistry_engine', None)
         self.engine=finite_phase_model.assemble(**config,stock=stock,bulk=bulk,water=water,threads=1)
         self.reversible = self.engine.modes == 'equilibrium'
         if config.get('precipitate') is not None:
             self.reversible &= config['precipitate']
-        return dict(rank=self.rank,communicator_size=self.communicator_size,native_threads=self.engine.native_threads,
+        return dict(chemistry_engine=PHREEQC,rank=self.rank,communicator_size=self.communicator_size,native_threads=self.engine.native_threads,
                     components=list(self.engine.components),gfw=list(self.engine.rm.GetGfw()),
                     engine_sha256=self.engine.engine_sha256,database_sha256=self.engine.database_sha256,
                     n=self.engine.n)
@@ -269,6 +305,7 @@ class ReactionWorker:
         if self.engine is not None:
             self.engine.close()
             self.engine=None
+        self.gem_mapping = None
 
 
 # These are the complete native operations accepted by the rank command loop.

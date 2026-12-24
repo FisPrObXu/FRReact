@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import numpy as np
 from .fluids import ATM_PA,database_binding,master_species,solution_block
+from .database_input import phreeqc_database
 from .runtime import engine_sha256
 from .raw_totals import native_input_file, normalize_native_input
 from .kinetic_options import deck_options
@@ -194,7 +195,8 @@ class ReactionModule(ReactionInput):
             raise ValueError(f'PhreeqcRM returned {self.native_threads} threads for {native_threads} requested')
         self.rm.SetErrorHandlerMode(0); self.rm.SetScreenOn(False)
         self.check(self.rm.SetComponentH2O(self.component_h2o),'SetComponentH2O')
-        self.check(self.rm.LoadDatabase(str(self.db)),'LoadDatabase')
+        with phreeqc_database(self.db) as loadable:
+            self.check(self.rm.LoadDatabase(str(loadable)),'LoadDatabase')
         self.check(self.rm.RunString(True,True,False,normalize_native_input(self.deck)),'compile chemistry')
         self.check(self.rm.RunString(True,False,True,'DELETE\n -all\nEND\n'),'clear workers')
         if self.component_basis_phases:

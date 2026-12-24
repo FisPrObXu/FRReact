@@ -6,6 +6,7 @@ relaxation step. Pressure and advected solutes are solved conservatively.
 """
 from .petsc_coupling import linear_world
 from dataclasses import dataclass
+from math import fsum
 from time import perf_counter
 
 import numpy as np
@@ -204,6 +205,21 @@ def relax(volume_m3, water_kg, solute_mol, pressure_Pa, edges, *,
                       float(np.max(np.abs(residual(pressure)))),iterations,timing,pressure)
 
 
+def _bath_diagonal(n, a, b, ports, internal, boundary):
+    """Sum incident conductances before rounding each static Laplacian diagonal.
+
+    A rounding error here multiplies the full potential in the matrix product,
+    whereas each physical face uses only a potential difference.
+    """
+    incident = [[] for _ in range(n)]
+    for i, j, weight in zip(a, b, internal, strict=True):
+        incident[i].append(weight)
+        incident[j].append(weight)
+    for i, weight in zip(ports, boundary, strict=True):
+        incident[i].append(weight)
+    return np.fromiter(map(fsum, incident), dtype=float, count=n)
+
+
 def equilibrated_bath(volume_m3, water_kg, solute_mol, provisional_pressure_Pa, edges, *,
                       bulk_modulus_Pa, bath_pressure_Pa, bath_mol_kg, relative_mass_tolerance):
     """Project an initial saturated state to its connected hydrostatic bath.
@@ -219,14 +235,19 @@ def equilibrated_bath(volume_m3, water_kg, solute_mol, provisional_pressure_Pa, 
     internal = conductance * np.sqrt(density[a] * density[b])
     boundary = port_conductance * density[ports]
     n = len(water_kg)
-    diagonal = np.bincount(np.r_[a, b, ports], weights=np.r_[internal, internal, boundary], minlength=n)
+    world = linear_world()
+    accurate = getattr(world, 'static_bath_fsum', False) is True
+    if accurate:
+        diagonal = _bath_diagonal(n, a, b, ports, internal, boundary)
+    else:
+        diagonal = np.bincount(np.r_[a, b, ports], weights=np.r_[internal, internal, boundary], minlength=n)
     system = coo_matrix((np.r_[diagonal, -internal, -internal],
                          (np.r_[np.arange(n), a, b], np.r_[np.arange(n), b, a])),
                         shape=(n, n)).tocsc()
-    if linear_world() is None:
+    if world is None:
         potential = spsolve(system, water_kg - water_target)
     else:
-        potential, _ = linear_world().solve(system, water_kg-water_target, 'static_storage_bath', symmetric=True)
+        potential, _ = world.solve(system, water_kg-water_target, 'static_storage_bath', symmetric=True)
     flux = internal * (potential[a] - potential[b])
     port_out = boundary * potential[ports]
     divergence = (np.bincount(a, weights=flux, minlength=n) - np.bincount(b, weights=flux, minlength=n)
@@ -235,7 +256,13 @@ def equilibrated_bath(volume_m3, water_kg, solute_mol, provisional_pressure_Pa, 
     residual = np.abs(accepted_water - water_target)
     if (not np.all(np.isfinite(accepted_water) & (accepted_water > 0.))
             or np.any(residual > relative_mass_tolerance * water_kg)):
-        raise ValueError('Static A0 pressure closure does not match the connected liquid EOS')
+        message = 'Static A0 pressure closure does not match the connected liquid EOS'
+        if accurate:
+            relative = residual / water_kg
+            i = int(np.argmax(relative))
+            message += (f' (row={i}, relative={relative[i]:.17g}, limit={relative_mass_tolerance:.17g},'
+                        f' water_kg={accepted_water[i]:.17g}, target_kg={water_target[i]:.17g})')
+        raise ValueError(message)
     endmember = np.broadcast_to(bath_mol_kg, (len(ports), solute_mol.shape[1]))
     dissolved, exchange = advect_mass(solute_mol, water_kg, accepted_water,
                                        a, b, flux, ports, port_out, endmember)

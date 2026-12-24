@@ -5,7 +5,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QAbstractItemView, QHeaderView, QPlainTextEdit,
                                QTabWidget, QTableWidget, QTableWidgetItem)
 
-from ..core.geological_model import registered_model
+from ..core.geological_model import registered_model,registration_view
 from .registered_design import stages
 
 
@@ -47,6 +47,14 @@ class GeologicalModel(QTabWidget):
         return table
 
     def load(self, spec, run, database):
+        if "a0" not in spec:
+            try:
+                spec = registration_view(spec, run)
+            except (TypeError, ValueError, KeyError):
+                # No joinable companion registration: let the registered-model
+                # check report its canonical mismatch for the raw revision.
+                params, a0, model = registered_model(spec, run)
+                raise
         params, a0, model = registered_model(spec, run)
         plan, live = params["physical_plan"], params["live"]
         grid, config = model["grid"], model["config"]

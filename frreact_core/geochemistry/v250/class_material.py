@@ -10,6 +10,18 @@ SCHEMA = 'frreact.class-material/1'
 STATES = ('retained_rock', 'existing_pore', 'partial_removal', 'complete_removal')
 
 
+def resolved_volume(residual, reference):
+    """Resolve closure at the scale of the operands, never of the residual.
+
+    Retain signed differences beyond the numerical band for rejection by
+    the caller. There is no absolute volume floor or transfer of mass.
+    """
+    scale = np.asarray(reference)
+    if not np.all(np.isfinite(scale) & (scale >= 0.)):
+        raise ValueError('Invalid volume reference')
+    return np.where(np.abs(residual) <= 96*np.finfo(float).eps*scale, 0., residual)
+
+
 def fraction(value):
     if type(value) not in (int, float) or not np.isfinite(value) or not 0 <= value <= 1:
         raise ValueError('体积分数须为 0 至 1 的有限数')
@@ -231,6 +243,7 @@ class MaterialState:
     exponents: np.ndarray
     k0: np.ndarray
     stock: np.ndarray
+    body_ids: tuple = ('2', '3')
 
     @classmethod
     def create(cls, source, config, basis):
@@ -285,21 +298,23 @@ class MaterialState:
         return Limits(phases, sites, self.vm[list(phases)], available, self.active_stock()[:, phases])
 
     def pore(self, stock=None, selected=True):
+        """Signed class ledger used by conservation checks and restart."""
         change = (self.stock if stock is None else stock) - self.initial_stock
         weights = self.volume_phases*self.vm if selected else np.broadcast_to(self.vm, self.volume_phases.shape)
         return self.initial_pore - np.einsum('cgm,gm->cg',change,weights)
 
-    def permeability(self):
-        pore = self.pore()
-        if np.any(pore < -96*np.finfo(float).eps*self.volume):
+    def usable_pore(self, selected=True):
+        pore = resolved_volume(self.pore(selected=selected),self.volume)
+        if np.any(pore < 0.):
             raise ValueError('类别孔容为负，不能计算导流能力')
-        # Closing a pore exactly can leave a signed last bit after the molar
-        # volume sum. Evaluate the power law at zero; retain raw stocks and pore ledger.
-        ratio = np.divide(np.maximum(0.,pore),self.initial_pore,out=np.ones_like(self.initial_pore),
+        return pore
+
+    def permeability(self):
+        ratio = np.divide(self.usable_pore(),self.initial_pore,out=np.ones_like(self.initial_pore),
                           where=self.initial_pore>0)
         return self.k0 * ratio**self.exponents
 
-    def apply(self, native_stock, *, timing=None):
+    def apply(self, native_stock, *, timing=None, delta=None):
         """Allocate within a cell, releasing dissolved solid volume before precipitation.
 
         No accepted state changes until the entire native return fits its local sites.
@@ -308,7 +323,12 @@ class MaterialState:
         old = self.active_stock()
         if native_stock.shape != old.shape or np.any(~np.isfinite(native_stock) | (native_stock<0)):
             raise ValueError('原生反应返回无效库存')
-        delta = native_stock-old
+        direct = delta is not None
+        if not direct:
+            delta = native_stock-old
+        elif (delta.shape!=old.shape or not np.isfinite(delta).all() or np.any(delta < -old)
+              or not np.array_equal(old+delta,native_stock)):
+            raise ValueError('Inconsistent domain reaction extent')
         # Use the native amount left after dissolution. Subtracting a nearly
         # unit dissolved fraction loses precision in a depleted phase's stock.
         fraction_left = np.divide(np.minimum(native_stock,old),old,out=np.ones_like(old),where=old>0)
@@ -316,6 +336,14 @@ class MaterialState:
         # Both real free solid capacity and the selected feedback pore must stay physical.
         remaining = self.pore(candidate,selected=False)
         geometry = self.pore(candidate)
+        if direct:
+            # Re-evaluating the pore of a large, almost unchanged inventory
+            # loses the very release that can make another phase grow.
+            loss = np.divide(np.maximum(-delta,0.),old,out=np.zeros_like(old),where=old>0)
+            released = (self.stock-self.fixed_stock)*self.vm*loss[:,None,:]
+            remaining = np.maximum(0.,self.pore(selected=False))+released.sum(axis=2)
+            geometry = np.maximum(0.,self.pore())+(released*self.volume_phases).sum(axis=2)
+            base_free,base_geo = remaining.copy(),geometry.copy()
         for j in range(len(self.phases)):
             demand = np.maximum(delta[:,j],0) * self.vm[j]
             if not demand.any():
@@ -356,6 +384,8 @@ class MaterialState:
             change = (base-self.initial_stock[c])*self.vm
             free = self.initial_pore[c]-change.sum(axis=1)
             geo = self.initial_pore[c]-(change*self.volume_phases).sum(axis=1)
+            if direct:
+                free,geo = base_free[c],base_geo[c]
             demand = np.maximum(delta[c],0)*self.vm
             if phases is not None:
                 phases+=demand>0

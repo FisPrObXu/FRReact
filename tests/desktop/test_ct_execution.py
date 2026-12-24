@@ -1,5 +1,6 @@
 """Exercise the queue state machine without starting MPI or touching the live slot."""
 import fcntl
+from io import BytesIO
 import json
 import os
 import sys
@@ -12,6 +13,30 @@ from unittest.mock import patch
 from frreact_desktop.core import ct_dispatch
 from frreact_desktop.core.geo_request import encode, store, digest
 from frreact_desktop.tools import ct_execution as ct
+
+
+class NativeWarnings(unittest.TestCase):
+    def test_only_intact_warnings_are_counted(self):
+        head = b'WARNING: Element Ti is contained in Rutile (which has 0.0 mass),\t\n'
+        warning = head+b'but is not in solution or other phases.\n'
+        retries = b'WARNING: Maximum iterations exceeded, 200\n\n'
+        error = b'ERROR: repeated native failure\n'
+        mixed = b'WARNING: Maximum iterations exceeded, 200ERROR: rank 5\n'
+        log = BytesIO()
+        ct._relay_phreeqc(BytesIO(warning*10000+retries*8000+error*2+mixed*2+head),log)
+        text = log.getvalue()
+        self.assertTrue(text.startswith(warning+retries))
+        self.assertIn(b'x 10000 including first occurrence: '+warning,text)
+        self.assertIn(b'x 8000 including first occurrence: '+retries.rstrip()+b'\n',text)
+        self.assertTrue(text.endswith(error*2+mixed*2+head))
+        self.assertLess(len(text),1024)
+
+    def test_untouched_unknowns_and_truncated_pair(self):
+        raw = (b'WARNING: Element Al is contained in Albite(low) (which has 0.0 mass),\t\n'
+               b'unknown mixed line\nWARNING: new exception\xff\n')*3+b'WARNING: Maximum iterations exceeded, 100'
+        log = BytesIO()
+        ct._relay_phreeqc(BytesIO(raw),log)
+        self.assertEqual(log.getvalue(),raw)
 
 
 class NativeExperiment(unittest.TestCase):
@@ -224,6 +249,10 @@ class NativeExperiment(unittest.TestCase):
         from frreact_desktop.ui import compute_manager as manager
         app = QApplication.instance() or QApplication([])
         page = SimpleNamespace(schedule=QTableWidget(0,8), scheduler_label=QLabel())
+        page.schedule.setProperty("dataColumns", [1, 3])
+        page.schedule_created_column = manager.add_created_column(page.schedule, 3)
+        page.context = SimpleNamespace(catalog=SimpleNamespace(
+            query=lambda sql, ids: [(rid, "2026-12-24T02:30:00+00:00") for rid in ids]))
         self.running()
         stages = [dict(fluid=f, duration_s=172800) for f in ("G", "W")]
         params = dict(request=dict(self.request["resources"], stages=stages),
@@ -232,6 +261,7 @@ class NativeExperiment(unittest.TestCase):
         with patch.object(manager, "frreact_source_root", return_value=self.base):
             manager.ComputeManagerPage._show_schedule(page, submissions=[submission])
         self.assertEqual(page.schedule.rowCount(), 1)
+        self.assertNotEqual(page.schedule.item(0,page.schedule_created_column).text(), "—")
         self.assertEqual([page.schedule.item(0,i).text() for i in range(1,7)],
                          ["test", "正式运行", "G", "0 天", "1 天", "4 天"])
 

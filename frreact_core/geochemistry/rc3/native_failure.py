@@ -10,6 +10,7 @@ import numpy as np
 from .raw_totals import native_input_file, normalize_native_input
 
 from .fluids import database
+from .database_input import phreeqc_database
 from .runtime import engine_sha256
 
 SCHEMA = 'frlbm.native-reaction-failure/1'
@@ -165,7 +166,8 @@ def replay(folder, *, attempt=False):
         rm.SetErrorHandlerMode(0)
         rm.SetScreenOn(False)
         check(rm,rm.SetComponentH2O(meta['component_h2o']),'set explicit solvent basis')
-        check(rm,rm.LoadDatabase(str(db)),'load the bound database')
+        with phreeqc_database(db) as loadable:
+            check(rm,rm.LoadDatabase(str(loadable)),'load the bound database')
         deck = (folder/'compiled_deck.pqi').read_text(encoding='utf-8')
         check(rm,rm.RunString(True,True,False,normalize_native_input(deck)),'compile the original native model')
         check(rm,rm.RunString(True,False,True,'DELETE\n -all\nEND\n'),'clear workers')

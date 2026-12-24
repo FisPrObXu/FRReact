@@ -59,11 +59,14 @@ class MainWindow(QMainWindow):
         self.model_windows = ModelWindowManager(context, self)
         context.model_windows = self.model_windows
         self.settings = QSettings("FRReact", "Desktop")
+        from .language import install
+        self.language = install(QApplication.instance(), self.settings)
         self._pages: dict[str, QWidget] = {}
         self._refreshing_results = False
         from ..core.version import APP_VERSION
         self.setWindowTitle(f"FRReact Desktop {APP_VERSION} · 科研工作台")
-        self.resize(1560, 960)
+        available=self.screen().availableGeometry()
+        self.resize(min(1560,int(available.width()*.95)),min(960,int(available.height()*.93)))
         self._build_docks()
         self._build_workspace()
         self._build_menus()
@@ -72,6 +75,14 @@ class MainWindow(QMainWindow):
         self.restoreGeometry(self.settings.value("geometry", b""))
         self.restoreState(self.settings.value("windowState", b""))
         self._restore_dock_layout()
+        if not self.settings.value("windowState"):
+            if available.width()<1360:
+                self.properties_dock.hide()
+            if available.height()<820:
+                self.tasks_dock.hide()
+            if available.width()<960:
+                self.explorer_dock.hide()
+        self._fit_screen()
         self.context.open_tab("welcome", {})
         if auto_scan:
             self.scan_stores(include_external=scan_external)
@@ -79,6 +90,23 @@ class MainWindow(QMainWindow):
         self._timer.timeout.connect(self._refresh_status)
         self._timer.start(3000)
         self._refresh_status()
+        if self.language.code == "en":
+            self.language.refresh(self)
+
+    def _fit_screen(self,*args):
+        if self.isMaximized() or self.isFullScreen():
+            return
+        bounds=self.screen().availableGeometry().adjusted(6,6,-6,-32)
+        self.resize(self.size().boundedTo(bounds.size()))
+        self.move(max(bounds.left(),min(self.x(),bounds.right()-self.width()+1)),
+                  max(bounds.top(),min(self.y(),bounds.bottom()-self.height()+1)))
+
+    def showEvent(self,event):
+        super().showEvent(event)
+        if not getattr(self,'_screen_hook',False) and self.windowHandle():
+            self.windowHandle().screenChanged.connect(self._fit_screen)
+            self._screen_hook=True
+            QTimer.singleShot(0,self._fit_screen)
 
     # ------------------------------------------------------------------ docks
     def _build_docks(self) -> None:
@@ -90,6 +118,7 @@ class MainWindow(QMainWindow):
         self.explorer_dock = QDockWidget("项目浏览器", self)
         self.explorer_dock.setObjectName("dock_explorer")
         self.explorer_dock.setWidget(self.explorer)
+        self.explorer_dock.setMinimumWidth(216)
         self.explorer_dock.setAllowedAreas(Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea)
         self.addDockWidget(Qt.LeftDockWidgetArea, self.explorer_dock)
 
@@ -163,7 +192,21 @@ class MainWindow(QMainWindow):
         if force:
             self.settings.setValue("forceDocked", "")
 
+    def _expand_workspace(self) -> None:
+        if self.expand_workspace.isChecked():
+            self._collapsed = [d for d in (self.properties_dock,self.tasks_dock) if not d.isHidden()]
+            for dock in self._collapsed:
+                dock.hide()
+            self.expand_workspace.setText("恢复面板")
+        else:
+            for dock in self._collapsed:
+                dock.show()
+            self._collapsed = []
+            self.expand_workspace.setText("展开工作区")
+
     def reset_dock_layout(self) -> None:
+        if self.expand_workspace.isChecked():
+            self.expand_workspace.trigger()
         self.addDockWidget(Qt.LeftDockWidgetArea, self.explorer_dock)
         self.addDockWidget(Qt.RightDockWidgetArea, self.properties_dock)
         self.addDockWidget(Qt.BottomDockWidgetArea, self.tasks_dock)
@@ -269,7 +312,7 @@ class MainWindow(QMainWindow):
                      toolbar=True)
 
         compute_menu = bar.addMenu("计算(&C)")
-        self._action(compute_menu, "计算管理器", lambda: self.open_tab("compute", {}))
+        self._action(compute_menu, "计算管理器", lambda: self.open_tab("compute", {}), toolbar=True)
         self._action(compute_menu, "新建计算请求…", self.new_run)
         self._action(compute_menu, "调度器状态…", self.show_scheduler_status)
         self._action(compute_menu, "原生窗口（真实计算）…", self.open_native_window)
@@ -278,7 +321,7 @@ class MainWindow(QMainWindow):
         self._action(compute_menu, "调度工单队列…", lambda: self.open_tab("dispatch", {}))
 
         results_menu = bar.addMenu("结果(&R)")
-        self._action(results_menu, "结果浏览器", lambda: self.open_tab("results", {}))
+        self._action(results_menu, "结果浏览器", lambda: self.open_tab("results", {}), toolbar=True)
         self._action(results_menu, "三维工作区", lambda: self.open_tab("view3d", {}),
                      toolbar=True)
         self._action(results_menu, "三维并排比较…", self.compare_3d_default)
@@ -301,16 +344,35 @@ class MainWindow(QMainWindow):
         tasks_action.setText("任务管理器")
         view_menu.addAction(tasks_action)
         view_menu.addSeparator()
+        self.expand_workspace = self._action(view_menu, "展开工作区", self._expand_workspace,
+                                              shortcut="F11", toolbar=True)
+        self.expand_workspace.setCheckable(True)
+        self.expand_workspace.setToolTip("临时收起属性和任务面板，再次点击恢复 (F11)")
         self._action(view_menu, "保存窗口布局", self.save_layout)
         self._action(view_menu, "重置窗口布局（全部停靠）", self.reset_dock_layout)
 
         help_menu = bar.addMenu("帮助(&H)")
+        self.language_menu = self.language.add_menu(help_menu)
+        help_menu.addSeparator()
+        from .pinyin import install
+        ime = install(QApplication.instance())
+        self.pinyin_action = help_menu.addAction("内置中文拼音输入  Ctrl+Shift+P")
+        self.pinyin_action.setCheckable(True)
+        self.pinyin_action.setChecked(ime.enabled)
+        self.pinyin_action.triggered.connect(ime.enable)
+        ime.toggled.connect(self.pinyin_action.setChecked)
+        ime.toggled.connect(self._pinyin_status)
+        help_menu.addSeparator()
         self._action(help_menu, "FRReact 科研操作手册", self.open_manual, shortcut="F1")
         self._action(help_menu, "本页帮助", self.open_context_help, shortcut="Shift+F1")
         self._action(help_menu, "环境与版本检查…", self.show_environment)
         self._action(help_menu, "科研索引健康检查…", self.show_index_health)
         self._action(help_menu, "数据布局", self.show_layout)
         self._action(help_menu, "关于 FRReact Desktop", self.show_about)
+
+    def _pinyin_status(self, enabled):
+        self.context.notify("中文拼音已开启。空格或数字选字，方括号翻页，回车输入原文。Ctrl+Shift+P 切换。"
+                            if enabled else "已切回系统输入法")
 
     def _action(self, menu, text: str, callback, *, shortcut: str | None = None,
                 toolbar: bool = False) -> QAction:
@@ -328,20 +390,25 @@ class MainWindow(QMainWindow):
         bar = self.statusBar()
         self.safety_label = QLabel("")
         self.counts_label = QLabel("")
+        from PySide6.QtWidgets import QSizePolicy
+        for label in (self.safety_label,self.counts_label):
+            label.setMinimumWidth(0)
+            label.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Preferred)
         bar.addWidget(self.safety_label, 1)
-        bar.addPermanentWidget(self.counts_label)
+        bar.addPermanentWidget(self.counts_label,1)
 
     def _wire(self) -> None:
         self.explorer.selectionChanged.connect(self._on_explorer_selection)
         self.context.openWorkspace.connect(self.open_tab)
         self.context.statusMessage.connect(self._status)
         self.context.catalogChanged.connect(self._refresh_counts)
+        self.context.catalogChanged.connect(self._close_deleted_results)
         self.context.runActivated.connect(lambda run_id: self.properties.show_run(run_id))
-        self.tabs.tabCloseRequested.connect(self._close_tab)
 
     # ---------------------------------------------------------------- actions
     def _status(self, message: str) -> None:
-        self.statusBar().showMessage(message, 8000)
+        from .language import tr
+        self.statusBar().showMessage(tr(message), 8000)
         if message:
             self.tasks.append_log(message)
 
@@ -350,8 +417,11 @@ class MainWindow(QMainWindow):
             budget = self.context.probe.budget()
         except Exception:  # noqa: BLE001
             return
-        self.safety_label.setText(
-            f"运行中 · {budget.campaign_note}" if budget.campaign_active else "")
+        from ..core.gem_progress import current_label
+        current = current_label(self.context.catalog)
+        self.safety_label.setText(current or (
+            f"运行中 · {budget.campaign_note}" if budget.campaign_active else ""))
+        self.safety_label.setToolTip(self.safety_label.text())
         self._refresh_counts()
         self.tasks.update_resources()
 
@@ -362,8 +432,9 @@ class MainWindow(QMainWindow):
             f"已完成 {summary['completed']} · 变量 {summary['variables']}")
 
     def _on_explorer_selection(self, kind: str, object_id: str) -> None:
-        self.properties.show(kind, object_id)
-        if kind == "database":
+        if kind!="gem_systems":
+            self.properties.show(kind, object_id)
+        if kind in ("database","gem_systems"):
             self.open_tab("databases", {"database_id": object_id})
         elif kind == "revision":
             self.open_tab("model", {"revision_id": object_id})
@@ -454,6 +525,12 @@ class MainWindow(QMainWindow):
             if self.tabs.widget(index) is widget:
                 self.tabs.setCurrentIndex(index)
                 return
+        if (widget.layout() is not None and not isinstance(widget,View3DPage)
+                and not widget.property("adaptivePage")
+                and not isinstance(widget,QMainWindow)):
+            from .responsive import scroll_content
+            scroll_content(widget)
+            widget.setProperty("adaptivePage",True)
         self.tabs.addTab(widget, title)
         self.tabs.setCurrentWidget(widget)
 
@@ -464,6 +541,8 @@ class MainWindow(QMainWindow):
             widget.select_project(payload.get("project_id") or self.context.current_project_id)
             if payload.get("revision_id"):
                 widget.select_revision(payload["revision_id"])
+            if payload.get("gem_run_id"):
+                widget.restore_gem(payload["gem_run_id"])
             if payload.get("experiment_id"):
                 widget.restore_experiment(payload["experiment_id"], payload.get("scenario_id", ""))
         elif key=="results" and payload.get("archive_id"):
@@ -497,32 +576,37 @@ class MainWindow(QMainWindow):
         elif key == "databases" and payload.get("database_id"):
             widget.select_database(str(payload["database_id"]))
         elif key == "compare3d":
-            runs = payload.get("runs") or []
-            field_a = payload.get("field_a") or self._first_field_set(runs[0] if runs else "")
-            field_b = payload.get("field_b") or self._first_field_set(runs[1] if len(runs) > 1 else "")
-            if field_a or field_b:
-                widget.set_pair(str(field_a or ""), str(field_b or ""))
+            widget.set_pair(payload.get("field_a", ""), payload.get("field_b", ""),
+                            variable=payload.get("variable", "pH"), runs=payload.get("runs") or [])
         elif key == "model" and payload.get("revision_id"):
             widget._reload_projects()
             index = widget.revision_combo.findData(payload["revision_id"])
             if index >= 0:
                 widget.revision_combo.setCurrentIndex(index)
 
+    def _close_deleted_results(self) -> None:
+        # A fresh calculation can reuse the same request ID. Discard stale pages
+        # even when the 3D page was previously detached from the visible tabs.
+        for key, page in list(self._pages.items()):
+            run_id = (key[4:] if key.startswith("run:") else
+                      getattr(page, "_run_id", "") if key == "view3d" else "")
+            if not run_id or self.context.catalog.get_run(run_id):
+                continue
+            index = self.tabs.indexOf(page)
+            if index >= 0:
+                self.tabs.removeTab(index)
+            self._pages.pop(key, None)
+            page.deleteLater()
+
     def _close_tab(self, index: int) -> None:
         widget = self.tabs.widget(index)
+        if widget is None:
+            return
         self.tabs.removeTab(index)
         for key, page in list(self._pages.items()):
             if page is widget and key.startswith("run:"):
                 self._pages.pop(key, None)
                 widget.deleteLater()
-
-    def closeEvent(self, event) -> None:  # noqa: N802
-        self.model_windows._save_state()
-        self.model_windows.close_all()
-        if self.model_windows.windows:
-            event.ignore()
-            return
-        event.accept()
 
     def _close_current(self) -> None:
         index = self.tabs.currentIndex()
@@ -796,30 +880,14 @@ class MainWindow(QMainWindow):
             return
         self.context.notify(f"项目已导出：{path}")
 
-    def _first_field_set(self, run_id: str) -> str:
-        if not run_id:
-            return ""
-        rows = self.context.catalog.query(
-            "SELECT f.id FROM field_sets f JOIN variables v ON v.field_set_id=f.id"
-            " WHERE f.run_id=? AND f.format='vti' AND v.key='pH' LIMIT 1", (run_id,))
-        if rows:
-            return str(rows[0]["id"])
-        rows = self.context.catalog.field_sets(run_id)
-        for row in rows:
-            if str(row["format"]) == "vti":
-                return str(row["id"])
-        return str(rows[0]["id"]) if rows else ""
-
     def compare_3d_default(self) -> None:
-        runs = self.context.catalog.list_runs(limit=400)
-        chosen = []
-        for row in runs:
-            if self._first_field_set(str(row["id"])):
-                chosen.append(str(row["id"]))
-            if len(chosen) >= 2:
-                break
-        if len(chosen) < 2:
-            self.context.notify("没有足够的两条带场数据的运行可供比较")
+        catalog = self.context.catalog
+        active = self.context.current_run_id
+        chosen = [active] if active and catalog.field_sets(active) else []
+        if not chosen:
+            chosen = [r["id"] for r in catalog.list_runs(has_fields=True, limit=2)]
+        if not chosen:
+            self.context.notify("没有可用的场数据")
             return
         self.open_tab("compare3d", {"runs": chosen})
 
@@ -1054,6 +1122,11 @@ class MainWindow(QMainWindow):
             f"目录 schema {CATALOG_SCHEMA_VERSION} · 项目格式 {PROJECT_FORMAT_VERSION}")
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if not self.model_windows.close_session():
+            event.ignore()
+            return
+        if self.expand_workspace.isChecked():
+            self.expand_workspace.trigger()
         self.save_layout()
         self.tasks.shutdown()
         super().closeEvent(event)

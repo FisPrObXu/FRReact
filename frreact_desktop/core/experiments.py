@@ -13,6 +13,7 @@ from typing import Any
 
 from .governance import ComputeService, RunRequest, PreflightReport
 from .object_model import scientific_hash
+from .databases import requires_ht_adapter
 from .authoring import derive, detach, recipes, resolve_stages
 
 MAX_VARIANTS = 200
@@ -49,7 +50,8 @@ def _base_mineral(name: str) -> str:
 
 
 def factor_catalog(databases: list[dict[str, Any]] | None = None) -> dict[str, Factor]:
-    database_values = [str(db["id"]) for db in (databases or []) if db.get("id")]
+    database_values = [str(db["id"]) for db in (databases or [])
+                       if db.get("id") and not requires_ht_adapter(db["id"])]
     return {
         "grid": Factor("grid", "网格分辨率", "原生计算网格的分辨率（不是可视化插值）",
                        ["25", "50", "75"]),
@@ -206,8 +208,9 @@ def _database_of(spec: dict[str, Any], databases: list[dict[str, Any]] | None) -
         return str(spec["database_id"])
     if spec.get("authoring_mode") == "ct-conditioned":
         return ""
-    if databases:
-        return str(databases[0].get("id") or "")
+    for db in databases or []:
+        if db.get("id") and not requires_ht_adapter(db["id"]):
+            return str(db["id"])
     return ""
 
 

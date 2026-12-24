@@ -52,12 +52,24 @@ class ModelWindowTests(unittest.TestCase):
         self.context = AppContext(self.catalog)
         self.context.model_windows = ModelWindowManager(self.context)
         self.manager = self.context.model_windows
+        self.manager.state_path = root / "model_windows.json"
 
     def tearDown(self):
         self.manager.close_all()
         self.context = None
         self.catalog = None
         self.tmp.cleanup()
+
+    def test_close_session_respects_unsaved_editor(self):
+        win = self.manager.open("proj_a", "rev_proj_a_1")
+        with patch.object(win.page,"is_dirty",return_value=True), patch.object(
+                QMessageBox,"question",return_value=QMessageBox.No):
+            self.assertFalse(self.manager.close_session())
+        self.assertTrue(win.isVisible())
+        self.assertTrue(self.manager.close_session())
+        self.assertFalse(self.manager.windows)
+        self.assertEqual(self.manager.restore(),1)
+        self.assertEqual(self.manager.windows[0].page.revision_combo.currentData(),"rev_proj_a_1")
 
     def test_four_windows_are_independent(self):
         windows = [

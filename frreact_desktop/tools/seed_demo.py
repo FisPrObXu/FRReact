@@ -46,7 +46,8 @@ def main() -> int:
     spec = dict(revision["spec"])
     spec["notes"] = f"演示 {time.time_ns()}"
     spec["name"] = "演示反应输运模型"
-    databases = catalog.list_databases()
+    from frreact_desktop.core.databases import requires_ht_adapter
+    databases = [d for d in catalog.list_databases() if not requires_ht_adapter(d["id"])]
     if databases:
         spec["database_id"] = databases[0]["id"]
     model = catalog.query("SELECT id FROM models WHERE project_id=?", (project.id,))[0]

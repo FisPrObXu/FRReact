@@ -17,11 +17,13 @@ from ..core.model_copy import (TEMPLATE_KINDS, delete_unreferenced_revision,
                                template_payload)
 
 STATUS_COLORS = {
+    "CANCELLED": "#526070",
     "COMPLETED": "#2f855a", "RUNNING": "#2b6cb0", "PAUSED": "#b7791f",
     "FAILED": "#c53030", "REJECTED": "#c53030", "QUEUED": "#805ad5",
     "DRAFT": "#718096", "ARCHIVED": "#718096", "SUPERSEDED": "#718096",
 }
 STATUS_LABELS = {
+    "CANCELLED": "已取消",
     "COMPLETED": "已完成", "RUNNING": "运行中", "PAUSED": "已暂停",
     "FAILED": "失败", "REJECTED": "已拒绝", "QUEUED": "排队中",
     "DRAFT": "草稿", "ARCHIVED": "已归档", "SUPERSEDED": "已被取代",
@@ -97,7 +99,9 @@ class ProjectExplorer(QWidget):
         for row in rows:
             runs_by_project[row["project_id"]].append(row)
         projects = self.context.catalog.list_projects(include_archive=True)
-        archived = [p for p in projects if p["kind"]=="archive"]
+        from ..core.task_scope import archived_project, formal_history
+        formal = formal_history(self.context.catalog)
+        archived = [p for p in projects if archived_project(p, formal)]
         project_root.setText(0, f"科研项目 ({len(projects)-len(archived)})")
         archive_root = QTreeWidgetItem([f"归档项目 ({len(archived)})"])
         archive_root.setData(0, Qt.UserRole, ("group","archives"))
@@ -110,7 +114,7 @@ class ProjectExplorer(QWidget):
             font = project_item.font(0)
             font.setBold(True)
             project_item.setFont(0, font)
-            if project["kind"]=="archive":
+            if archived_project(project, formal):
                 archive_root.addChild(project_item)
                 project_item.setData(0, Qt.UserRole, ("archive_project",project["id"]))
                 if not self._include_archived_projects:
@@ -200,6 +204,9 @@ class ProjectExplorer(QWidget):
         database_root = QTreeWidgetItem(["热力学数据库"])
         database_root.setData(0, Qt.UserRole, ("group", "databases"))
         self.tree.addTopLevelItem(database_root)
+        systems = QTreeWidgetItem(["GEMS3K"])
+        systems.setData(0, Qt.UserRole, ("gem_systems", "gem-systems"))
+        database_root.addChild(systems)
         for database in self.context.catalog.list_databases():
             child = QTreeWidgetItem([database["title"] or database["name"]])
             child.setData(0, Qt.UserRole, ("database", database["id"]))
@@ -226,7 +233,8 @@ class ProjectExplorer(QWidget):
             self._filter_item(self.tree.topLevelItem(index), text)
 
     def _filter_item(self, item: QTreeWidgetItem, text: str) -> bool:
-        own = text in item.text(0).lower() if text else True
+        from .language import tr
+        own = not text or text in item.text(0).lower() or text in tr(item.text(0)).lower()
         child_visible = False
         for index in range(item.childCount()):
             child_visible |= self._filter_item(item.child(index), text)
@@ -264,7 +272,7 @@ class ProjectExplorer(QWidget):
             self.context.open_tab("results",{"archive_id":object_id})
         elif kind == "run":
             self.context.open_tab("run", {"run_id": object_id})
-        elif kind == "database":
+        elif kind in ("database","gem_systems"):
             self.context.open_tab("databases", {"database_id": object_id})
         elif kind == "revision":
             self.context.open_tab("model", {"revision_id": object_id})
@@ -385,7 +393,7 @@ class ProjectExplorer(QWidget):
             menu.addAction(compare_action)
         if kind in ("project", "run"):
             menu.addSeparator()
-            remove = QAction("删除项目…" if kind == "project" else "删除计算…", self)
+            remove = QAction("删除项目…" if kind == "project" else "删除计算结果…", self)
             remove.triggered.connect(lambda: self._remove(kind, object_id))
             menu.addAction(remove)
         if not menu.isEmpty():

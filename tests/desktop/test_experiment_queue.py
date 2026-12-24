@@ -92,6 +92,7 @@ class ExperimentQueue(unittest.TestCase):
             self.launch.assert_called_once()
             self.assertEqual(page.schedule.item(0,1).text(), "CT test")
             self.assertEqual(page.schedule.item(0,2).text(), "等待准备服务")
+            self.assertNotEqual(page.schedule.item(0,page.schedule_created_column).text(), "—")
             self.assertFalse(page.ticket_button.isEnabled())
             self.assertFalse(self.ctx.production.create_ticket("a").allowed)
             self.assertFalse(self.ctx.compute.transition("a", "ARCHIVED"))

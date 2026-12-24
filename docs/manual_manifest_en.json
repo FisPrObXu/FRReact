@@ -1,0 +1,44 @@
+{
+  "schema": "frreact.manual-manifest/1",
+  "title": "FRReact User Guide",
+  "version": "2026-12-22",
+  "source_language": "en",
+  "topics": [
+    {
+      "id": "start",
+      "title": "Getting started",
+      "section": "Getting started",
+      "file": "FRREACT_USER_MANUAL_EN.md"
+    },
+    {
+      "id": "minerals",
+      "title": "Model and chemistry",
+      "section": "Model and chemistry",
+      "file": "FRREACT_USER_MANUAL_EN.md"
+    },
+    {
+      "id": "experiment",
+      "title": "Experiment design",
+      "section": "Experiment design",
+      "file": "FRREACT_USER_MANUAL_EN.md"
+    },
+    {
+      "id": "compute",
+      "title": "Compute Manager",
+      "section": "Compute Manager",
+      "file": "FRREACT_USER_MANUAL_EN.md"
+    },
+    {
+      "id": "results",
+      "title": "Results and 3D views",
+      "section": "Results and 3D views",
+      "file": "FRREACT_USER_MANUAL_EN.md"
+    },
+    {
+      "id": "analysis",
+      "title": "Analysis and export",
+      "section": "Analysis and export",
+      "file": "FRREACT_USER_MANUAL_EN.md"
+    }
+  ]
+}

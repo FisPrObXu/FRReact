@@ -92,11 +92,14 @@ def resolve_stages(spec):
         evidence = (solution or {}).get("source") or {}
         if (solution and solution.get("prepared_solution_sha256")
                 and evidence.get("temperature_C", stage.get("temperature_C")) == stage.get("temperature_C")
-                and evidence.get("pressure_Pa", spec.get("pressure_Pa")) == spec.get("pressure_Pa")):
+                and evidence.get("pressure_Pa", spec.get("pressure_Pa"))
+                == stage.get("pressure_Pa", spec.get("pressure_Pa"))):
             stage["prepared_solution_sha256"] = solution["prepared_solution_sha256"]
 
 
 def copy_parameters(target, source, mapping, groups, revision_id):
+    from .chemistry import check_transfer
+    check_transfer(source, target, groups, ("physics", "mesh", "mpi"))
     result = deepcopy(target)
     detach(result)
     source = deepcopy(source)
@@ -201,6 +204,14 @@ def registered_parameters(spec, run):
     live = params["live"]
     mapping = live["label_mapping"]["source_to_model"]
     classes = config["classes"]
+    source_minerals = {row.get("name"): row for row in spec.get("minerals", [])
+                       if isinstance(row, dict)}
+    permissions = {name: ((source_minerals.get(name) or {}).get("permission")
+                          or (model.get("phase_permissions") or {}).get(name)
+                          or "equilibrium")
+                   for name in spec["phases"]}
+    role_names = {"equilibrium": "平衡相", "dissolve_only": "仅溶解相",
+                  "precipitate_only": "仅沉淀相", "fixed": "固定相"}
     materials = []
     for label, key in mapping.items():
         c = classes[key]
@@ -211,14 +222,15 @@ def registered_parameters(spec, run):
         materials.append(dict(label=label, name=m["name"], initial_state=state,
             porosity=phi, permeability_m2=c["K_m2"], interpretation=c["role"],
             hydraulic_domain="可达" if m["accessible"] else "不可达",
-            flow_enabled=c["K_m2"] > 0, phase_rules=from_native(config, key),
+            flow_enabled=c["K_m2"] > 0, phase_rules=from_native(config, key, permissions),
             solid_mineral_fractions=c["solid_volume_fractions"] if phi < 1 else {},
             restricted_precipitation_phases=[phase for phase, zones in
                 config["class_model"]["precipitation"].items() if key in zones and
                 phase in config["class_model"].get("capacity_limited_precipitation", {})],
             permeability_exponent=m.get("permeability_exponent"),
             throat_fraction=None if key == str(spec["initialization"]["interface_class"]) else 0.))
-    minerals = [dict(name=name, role="平衡相", finite=True, permission="equilibrium",
+    minerals = [dict(name=name, role=role_names.get(permissions[name], "平衡相"), finite=True,
+                      permission=permissions[name],
                       database_phase=model["aliases"].get(name, name),
                       molar_volume_m3_mol=grid["phase_molar_volume_cm3_mol"][name] * 1e-6)
                 for name in spec["phases"]]
@@ -263,19 +275,54 @@ def aperture_key(spec):
                    if m["initial_state"] == "reopened"))
 
 
-def calculate_apertures(spec, meta):
-    """Use the native CT shared-face accounting with original (not remapped) labels."""
+def ct_grid_issue(native_zyx, grid):
+    """Explain the shared-face throat constraint in the editor's XYZ order."""
+    from math import gcd, isqrt
+    from numbers import Integral
+    if (not isinstance(native_zyx, (tuple, list)) or len(native_zyx) != 3
+            or not all(isinstance(n, Integral) and not isinstance(n, bool) and n > 0
+                       for n in native_zyx)):
+        return "CT 原生尺寸缺失或无效，请先绑定 CT 结构包。"
+    native = tuple(map(int, reversed(native_zyx)))
+    grid = grid if isinstance(grid, dict) else {}
+    dims = [grid.get(k) for k in ("nx", "ny", "nz")]
+    values = [int(n) if isinstance(n, Integral) and not isinstance(n, bool) and n > 0
+              else None for n in dims]
+    ratios = [f"{n/k:g}" if k else "—" for n, k in zip(native, values)]
+    if not all(values):
+        reason = "请在「网格与边界」填写 " + "、".join(
+            axis for axis, k in zip("XYZ", values) if not k) + " 网格数"
+    elif any(n % k for n, k in zip(native, values)):
+        reason = "CT 反应网格无法整除原生尺寸"
+    elif len({n // k for n, k in zip(native, values)}) != 1:
+        reason = "三个轴的倍率不同"
+    elif native[0] // values[0] < 3:
+        reason = "孔喉计算要求倍率至少为 3"
+    else:
+        return ""
+    common = gcd(*native)
+    divisors = {d for k in range(1, isqrt(common)+1) if common % k == 0
+                for d in (k, common//k) if d >= 3 and all(4 <= n//d <= 512 for n in native)}
+    hint = ""
+    if divisors:
+        factor = min(divisors, key=lambda d: (abs(d-12), d))
+        hint = "。可整除的网格示例 " + "×".join(str(n//factor) for n in native) + f"（倍率 {factor}）"
+    return (reason + "。XYZ 原生 " + "×".join(map(str, native)) +
+            "，网格 " + "×".join(str(k or "待填") for k in values) +
+            "，倍率 " + " / ".join(ratios) + "。三轴须为相同整数倍且至少为 3" + hint)
+
+
+def checked_labels(spec, meta):
+    """Read the CT volume only after checking its provenance and nesting."""
     import hashlib
     from zipfile import ZipFile
     import numpy as np
-    from frreact_core.geochemistry.v250 import ct_throats
-    key = aperture_key(spec)
     ct = spec["ct_source"]
+    issue = ct_grid_issue(ct.get("native_shape_zyx"), spec.get("grid"))
+    if issue:
+        raise ValueError(issue)
+    key = aperture_key(spec)
     shape = tuple(ct["native_shape_zyx"])
-    grid = [spec["grid"].get(k) for k in ("nz", "ny", "nx")]
-    if (not all(grid) or any(n % k for n, k in zip(shape, grid))
-            or len({n // k for n, k in zip(shape, grid)}) != 1 or shape[0] // grid[0] < 3):
-        raise ValueError("孔喉计算需要三个轴按相同整数倍嵌套，倍率至少为 3")
     if not key["targets"] or not set(key["targets"]) <= set(key["open_labels"]):
         raise ValueError("请设置可达的完全去充填区")
     if key["axis"] not in ("x", "y", "z"):
@@ -297,6 +344,17 @@ def calculate_apertures(spec, meta):
     counts = {str(i): int(n) for i, n in zip(*np.unique(labels, return_counts=True))}
     if counts != ct["class_voxel_counts"]:
         raise ValueError("CT 标签数与绑定记录不符")
+    return labels
+
+
+def calculate_apertures(spec, meta):
+    """Use the native CT shared-face accounting with original (not remapped) labels."""
+    from frreact_core.geochemistry.v250 import ct_throats
+    labels = checked_labels(spec, meta)
+    shape = labels.shape
+    grid = [spec["grid"][k] for k in ("nz", "ny", "nx")]
+    counts = spec["ct_source"]["class_voxel_counts"]
+    key = aperture_key(spec)
     result = {}
     for target in key["targets"]:
         ap = ct_throats.Aperture.compile(labels, shape[0] // grid[0], sorted(map(int, counts)),

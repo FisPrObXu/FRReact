@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .catalog import Catalog
+from .high_temperature import is_fixed_table
 from .object_model import DatabaseRef, sha256_file, scientific_hash, slugify
 
 KEYWORDS = {
@@ -92,7 +93,9 @@ def parse_phreeqc_database(path: str | Path) -> DatabaseRef:
             if element and element.group(0) not in elements:
                 elements.append(element.group(0))
         elif section == "PHASES":
-            if not line[:1].isspace():
+            # FRReact's native projections write the mass-action equation
+            # flush left as well. Its formula is not a second phase name.
+            if not line[:1].isspace() and "=" not in stripped.partition("#")[0] and not stripped.startswith("-"):
                 token = stripped.split()[0]
                 if token and token not in minerals:
                     minerals.append(token)
@@ -171,6 +174,35 @@ def compatibility_for(database: dict[str, Any] | None,
     return report
 
 
+def requires_ht_adapter(database_id):
+    """A general PHREEQC file picker cannot load a source model or a grid."""
+    from frreact_core.geochemistry.continuous_ht import PRIMARY, PARENTS
+    return database_id == PRIMARY or database_id in PARENTS
+
+
+def register_continuous(catalog):
+    """The catalog stores the continuous source identity, never one pressure slice."""
+    from frreact_core.geochemistry import continuous_ht as ht
+    if not (ht.HOME / "index.json").is_file():
+        return 0
+    entries = []
+    for name in (ht.PRIMARY, *ht.PARENTS):
+        path, row, _ = ht.verified(name)
+        primary = name == ht.PRIMARY
+        entries.append(DatabaseRef(
+            id=name, name=name, title=name, filename=path.name, sha256=row["sha256"],
+            version="SUPCRTBL · 23" if primary else "PyGCC 1.5.4",
+            source_path=str(path), elements=row["elements"], species=row["species"],
+            minerals=row["minerals"], registered=True,
+            meta=dict(schema="frreact.continuous-ht/1", parent=row["parent"],
+                      parent_sha256=row["parent_sha256"], temperature_C=[225,340],
+                      pressure_MPa=[17,20] if primary else [17.70,18.68])))
+    with catalog.transaction():
+        for entry in entries:
+            catalog.upsert_database(entry)
+    return len(entries)
+
+
 class DatabaseManager:
     def __init__(self, catalog: Catalog):
         self.catalog = catalog
@@ -184,7 +216,8 @@ class DatabaseManager:
 
                 item[key] = json.loads(item.get(f"{key}_json") or "[]")
             rows.append(item)
-        return rows
+        from frreact_core.geochemistry.continuous_ht import PRIMARY, PARENTS
+        return sorted(rows, key=lambda r: 0 if r["id"] == PRIMARY else 1 if r["id"] in PARENTS else 2)
 
     def get(self, database_id: str) -> dict[str, Any] | None:
         for row in self.list():
@@ -194,6 +227,8 @@ class DatabaseManager:
 
     def register_file(self, path: str | Path) -> DatabaseRef:
         database = parse_phreeqc_database(path)
+        if is_fixed_table(Path(path), database.sha256):
+            raise ValueError("Use the registered continuous HT source or the fixed T/P references.")
         self.catalog.upsert_database(database)
         self.catalog.audit("register_database", "database", database.id,
                            {"sha256": database.sha256, "path": str(path)})

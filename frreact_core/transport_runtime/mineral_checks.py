@@ -92,7 +92,7 @@ def review_classes(cfg,site):
 
 def verify_support(data,a0,record):
     """Use the actual A0 operator and archived element matrix, including user-defined phases."""
-    from geochemistry.v250.interface_domains import ReactionOwners
+    from geochemistry.v250.multisite import ReactionOwners
     from transport_runtime.adaptive import layout_for
     material=data['materials']
     target=material.ids[data['target']]

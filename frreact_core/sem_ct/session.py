@@ -105,7 +105,7 @@ def create_or_load(store, project_id, *, sem_tiff=None, docx=None, audit=None,
         "sample_identity": {
             "status": "AWAITING_USER_CONFIRMATION",
             "project_candidate": project_id,
-            "evidence": "SEM report is labelled 项目 2_区 18; CT project is 57R-1W18-21. The supplied audit states sample identity is NOT_CONFIRMED. User must confirm same physical sample and observed surface.",
+            "evidence": "SEM and CT sample identity is NOT_CONFIRMED. User must confirm same physical sample and observed surface.",
             "confirmed_by": None, "confirmed_utc": None,
         },
         "sem": {"tiff": inputs.get("sem_tiff"), "metadata_file": "sem_metadata.json",

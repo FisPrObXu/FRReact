@@ -154,6 +154,8 @@ class Aperture:
         # fraction f and Poiseuille conductance fraction f².
         residual = (1.-fill)**2
         permeability = flow.material.permeability()
+        if getattr(flow, 'split_native_ports', False):
+            return self._partitioned_conductance(flow, permeability, residual)
         original, _ = flow.conductance(permeability)
         updated = []
         for d,(face,a,b,g,h,left_wall,right_wall) in enumerate(self.ports):
@@ -170,6 +172,37 @@ class Aperture:
             updated.append(np.maximum(arriving,0.))
         return updated
 
+    def _partitioned_conductance(self, flow, permeability, residual):
+        """Sum only disjoint measured contact counts, never infer a new face."""
+        updated = []
+        group_count = permeability.shape[1]
+        for d,(face,a,b,g,h,left_wall,right_wall) in enumerate(self.ports):
+            registered_face,la,lg,lb,lh,count = flow.contacts[d]
+            keys = (registered_face*group_count+lg)*group_count+lh
+            selected_keys = (face*group_count+g)*group_count+h
+            count_background = count.copy()
+            if selected_keys.size:
+                order = np.argsort(keys)
+                indices = np.searchsorted(keys[order], selected_keys)
+                if np.any(indices >= len(order)) or not np.array_equal(keys[order[indices]], selected_keys):
+                    raise ValueError('Aperture port has no registered face/material contact')
+                # Subtract native contact counts, not floating-point conductances.
+                # This keeps a tiny background branch when a much stronger open
+                # pore branch shuts; counts cannot create a new cross-face edge.
+                np.subtract.at(count_background, order[indices], 1)
+            if np.any(count_background < 0):
+                raise ValueError('Aperture repeats more native ports than registered')
+            weight = flow.area[d]/(flow.factor**2*flow.mu*flow.d[d])
+            num_faces = len(flow.edges[d][0])
+            background = weight*np.bincount(registered_face,weights=count_background*
+                _harmonic(permeability[la,lg],permeability[lb,lh]),minlength=num_faces)
+            left, right = permeability[a,g], permeability[b,h]
+            left = left * np.where(left_wall,residual[a],1.)
+            right = right * np.where(right_wall,residual[b],1.)
+            throat = weight*np.bincount(face,weights=_harmonic(left,right),minlength=num_faces)
+            updated.append(background+throat)
+        return updated
+
 
 def _harmonic(left, right):
     total = left+right
@@ -184,6 +217,28 @@ class Placement:
     capacity_m3: np.ndarray
     phases: tuple
     molar_volume_m3: np.ndarray
+    body_first: tuple = ()
+
+    def with_body_growth(self, material):
+        """Track other permitted precipitates when growth outfills the body.
+
+        Historical columns keep their throat-first priority and order. A
+        previous checkpoint lacking the extra columns had zero such deposits
+        in its throat. No inherited body stock is moved into a throat.
+        """
+        site = self.target
+        extra = tuple(int(j) for j in np.flatnonzero(
+            (material.weights[site] > 0.) & material.volume_phases[site]) if j not in self.phases)
+        if not extra:
+            return self
+        phases = self.phases + extra
+        return replace(self, phases=phases, body_first=extra, molar_volume_m3=material.vm[list(phases)])
+
+    def _width(self, stock):
+        if stock.ndim != 2 or stock.shape[0] != len(self.capacity_m3) or stock.shape[1] not in (
+                len(self.phases), len(self.phases)-len(self.body_first)):
+            raise ValueError('Unexpected CT throat phase columns')
+        return stock.shape[1]
 
     @property
     def target(self):
@@ -200,6 +255,9 @@ class Placement:
 
     def retained(self, old, new, throat_mol):
         """Keep the fraction of inherited throat inventory that survives dissolution."""
+        width = self._width(throat_mol)
+        if width < len(self.phases):
+            throat_mol = np.pad(throat_mol, ((0,0),(0,len(self.phases)-width)))
         parent = (old.stock-old.fixed_stock)[:, self.target, self.phases]
         returned = (new.stock-new.fixed_stock)[:, self.target, self.phases]
         if throat_mol.shape != parent.shape or not np.all((throat_mol >= 0.) & (throat_mol <= parent)):
@@ -215,21 +273,36 @@ class Placement:
         permitted = returned-parent
         incoming = np.maximum(permitted,0.)
         free = np.maximum(self.capacity_m3-retained@self.molar_volume_m3,0.)
-        addition = incoming@self.molar_volume_m3
+        # Only the original phases take throat space ahead of body space.
+        count = len(self.phases) - len(self.body_first)
+        addition = incoming[:,:count]@self.molar_volume_m3[:count]
         allocated = np.divide(free,addition,out=np.ones_like(addition),where=addition>free)
-        occupied = retained + incoming*allocated[:, None]
+        occupied = retained.copy()
+        occupied[:,:count] += incoming[:,:count]*allocated[:, None]
+        pore = new.pore()[:,self.target]
+        if self.body_first:
+            # Pore already accounts for ALL net mineral changes. Fill precisely
+            # the part of the newly precipitated body minerals that cannot fit
+            # in the body, in proportion to their volumes. Never use more than
+            # the new local growth or the actual remaining throat capacity.
+            remaining = np.maximum(self.capacity_m3 - self.volume(occupied), 0.)
+            need = np.maximum(remaining - np.maximum(pore, 0.), 0.)
+            growth = incoming[:,count:]
+            added = growth @ self.molar_volume_m3[count:]
+            fraction = np.divide(np.minimum(need,added), added, out=np.zeros_like(added), where=added>0.)
+            occupied[:,count:] += growth*fraction[:,None]
         # Summing up to the native inventory can round past its last bit.
         occupied = np.minimum(occupied,returned)
-        check_inventory(occupied,self.capacity_m3,self.molar_volume_m3,returned,new.pore()[:,self.target])
+        check_inventory(occupied,self.capacity_m3,self.molar_volume_m3,returned,pore)
         return occupied
 
     def volume(self, occupancies):
-        return occupancies @ self.molar_volume_m3
+        return occupancies @ self.molar_volume_m3[:self._width(occupancies)]
 
     def body(self, material, occupancies):
         """Use body permeability as the baseline before narrowing the occupied ports."""
         stock = material.stock.copy()
-        stock[:, self.target, self.phases] -= occupancies
+        stock[:, self.target, self.phases[:self._width(occupancies)]] -= occupancies
         return replace(material, stock=stock)
 
     def conductance(self, flow, occupancies):
@@ -254,5 +327,17 @@ def check_inventory(stock, capacity, molar_volume, total_stock, pore):
         raise ValueError('Invalid CT throat capacity or mineral inventory')
     fill = stock @ molar_volume
     epsilon = 64*np.finfo(float).eps*np.maximum(capacity,np.abs(pore))
-    if np.any(fill > capacity + epsilon) or np.any(capacity - fill > pore + epsilon):
-        raise ValueError('Body and throat volumes do not fit the accepted target pore volume')
+    # A cell with no throat can still have a filled body. At exact closure
+    # scaling a subtractive residual by itself would reject every negative
+    # last bit. Use the deposit scale only to recognize a closed target.
+    # The throat capacity bound and the stored signed pore remain unchanged.
+    from .class_material import resolved_volume
+    physical = resolved_volume(pore,total_stock @ molar_volume)
+    # Do not penalise a tiny positive pore if it accommodates real throat
+    # space. Capacity and fill are compared at their own scale.
+    gap = capacity - fill - np.maximum(physical,pore)
+    bad = (fill > capacity + epsilon) | (gap > epsilon)
+    if bad.any():
+        i = int(np.flatnonzero(bad)[0])
+        raise ValueError('Body and throat volumes do not fit the accepted target pore volume '
+                         f'cell={i}, pore={pore[i]:.8g}, capacity={capacity[i]:.8g}, fill={fill[i]:.8g}')

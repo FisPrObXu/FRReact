@@ -11,7 +11,7 @@ from .petsc_study import ROOT, optional_bytes
 
 STUDY = ROOT/'var/optional/registered'
 QUEUE = ROOT/'var/run/verification-geohistory/queue.json'
-FORMAL_SAMPLES = 4
+FORMAL_SAMPLES = 5
 LABELS={'CANCELLED':'已撤销','WAIT_INPUT':'等待输入','QUEUED':'未开始排队','RUNNING':'运行中','RESUMABLE':'已开始待接续',
         'FAILED':'故障暂停','PAUSED':'用户或维护暂停','COMPLETED':'已完成','SUPERSEDED':'被新目标替代'}
 CT_STATES={
@@ -267,11 +267,11 @@ def snapshot():
             sleep(.05)
             continue
         geo=read(STUDY/'geology.json') or {}
-        samples=geo.get('samples',[dict(id=f'待登记样品 {i}',state='WAIT_INPUT',reason='待研究者确认样品、流体和观测节点') for i in range(1,5)])
+        samples=geo.get('samples',[dict(id=f'待登记样品 {i}',state='WAIT_INPUT',reason='待研究者确认样品、流体和观测节点') for i in range(1,FORMAL_SAMPLES+1)])
         histories=[j for j in jobs if j['kind']=='geohistory']
         queued=queued_rows(read)
         formal=histories+queued
-        # Four formal samples: verified geohistory rows plus registered CT-route
+        # Formal samples: verified geohistory rows plus registered CT-route
         # rows; vacant UI slots only fill the remaining positions.
         pending=preparation_rows(samples,histories,read,records)
         samples=histories+pending[:max(0,FORMAL_SAMPLES-len(formal))]

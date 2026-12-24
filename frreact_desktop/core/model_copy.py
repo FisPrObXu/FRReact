@@ -29,6 +29,7 @@ from typing import Any
 
 from .catalog import Catalog
 from .authoring import with_mpi
+from .chemistry import check_transfer
 from .object_model import Model, scientific_hash, utc_now
 from .project_service import ProjectService, stable_id
 
@@ -215,6 +216,7 @@ def build_plan(source_spec: dict[str, Any], target_spec: dict[str, Any], tabs: l
                include_mineral_inventory_rules: bool = True) -> CopyPlan:
     """Build a copy plan; raise ValueError when a selected tab needs mapping."""
     selected = [tab for tab in tabs if tab in TAB_LABELS]
+    check_transfer(source_spec, target_spec, selected, ("grid", "mpi"))
     if not selected:
         raise ValueError("至少选择一个模型标签页")
     plan = CopyPlan(tabs=selected)
@@ -276,6 +278,7 @@ def build_plan(source_spec: dict[str, Any], target_spec: dict[str, Any], tabs: l
 def apply_plan(source_spec: dict[str, Any], target_spec: dict[str, Any],
                plan: CopyPlan) -> dict[str, Any]:
     """Return a new target spec with the plan applied (target spec untouched)."""
+    check_transfer(source_spec, target_spec, plan.tabs, ("grid", "mpi"))
     result = copy.deepcopy(target_spec)
     for path, value in plan.direct.items():
         result[path] = copy.deepcopy(value)
@@ -556,6 +559,10 @@ def template_payload(spec: dict[str, Any], kind: str) -> dict[str, Any]:
     if keys is None:
         return copy.deepcopy(spec)
     payload = {key: copy.deepcopy(spec[key]) for key in keys if key in spec}
+    if spec.get("gem_system"):
+        payload["_gem_system_sha256"] = spec["gem_system"]["sha256"]
+    if "chemistry_engine" in spec:
+        payload["_chemistry_engine"] = spec["chemistry_engine"]
     payload["_template_kind"] = kind
     payload["_sample_dependent"] = ["ct_source", "grid", "frozen_native",
                                     "minerals[].inventory_mol", "materials 类别参数"]
@@ -564,6 +571,15 @@ def template_payload(spec: dict[str, Any], kind: str) -> dict[str, Any]:
 
 def apply_template_payload(spec: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
     """Apply a template payload; sample identity keys are never taken from it."""
+    payload = copy.deepcopy(payload)
+    marker = dict(payload)
+    if "_chemistry_engine" in payload:
+        marker["chemistry_engine"] = payload["_chemistry_engine"]
+    if "_gem_system_sha256" in payload:
+        marker["gem_system"] = {"sha256": payload["_gem_system_sha256"]}
+    check_transfer(marker, spec, [k for k in payload if not k.startswith("_")], ("boundary",))
+    from .authoring import detach
+    detach(payload)
     result = copy.deepcopy(spec)
     for key in ("ct_source", "grid", "frozen_native", "materials"):
         payload.pop(key, None)

@@ -102,7 +102,7 @@ class ChemistrySystemPage(QWidget):
         self.open_model_button.clicked.connect(
             lambda: self.context.open_tab("model", {}))
         self.open_database_button.clicked.connect(
-            lambda: self.context.open_tab("database", {}))
+            lambda: self.context.open_tab("databases", {}))
 
     # ---------------------------------------------------------------- refresh
     def refresh(self) -> None:
@@ -197,6 +197,17 @@ class ChemistrySystemPage(QWidget):
             self.compat_info.setText("")
             self.compat_table.setRowCount(0)
 
+        from ..core.chemistry import GEMS, summary as chemistry_summary, review
+        gem = spec.get("chemistry_engine") == GEMS
+        if gem:
+            self.database_info.setText(chemistry_summary(spec))
+            self.compat_table.setRowCount(0)
+            self.compat_info.setStyleSheet("color:#895208;")
+            try:
+                issues = review(spec)["review"]["warnings"]
+            except (TypeError, ValueError, OSError, KeyError) as exc:
+                issues = [str(exc)]
+            self.compat_info.setText("仅核对配置 · " + "，".join(issues))
         fluid = spec.get("fluid") or {}
         composition = fluid.get("composition") or {}
         gas = spec.get("gas") or {}
@@ -221,6 +232,8 @@ class ChemistrySystemPage(QWidget):
                 status = "缺失"
             elif report and any(item.startswith(f"{name} →") for item in report.substituted):
                 status = "显式替换"
+            if gem:
+                status = "待核对映射"
             self.minerals_table.insertRow(index)
             self.minerals_table.setItem(index, 0, QTableWidgetItem(name))
             self.minerals_table.setItem(index, 1, QTableWidgetItem(str(mineral.get("role", ""))))

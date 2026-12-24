@@ -5,6 +5,7 @@ import numpy as np
 
 from .petsc_coupling import CoupledWorld
 from .petsc_transport_interval import integrate
+from .transport_diagnostics import copy_to_record, merge_component_results
 
 
 class ComponentGroupWorld(CoupledWorld):
@@ -65,6 +66,9 @@ class ComponentGroupWorld(CoupledWorld):
             exported[first:last] = np.sum([r['exported'] for r in members],axis=0)
             for value,frequency in members[0]['reasons'].items():
                 reasons[value] = reasons.get(value,0)+frequency
+        merged = merge_component_results(
+            [results[group*ranks_per_group] for group in range(groups)], components, steps)
+        merged['diagnostic_s'] = max(r.get('diagnostic_s', 0.) for r in results)
         record.update(component_groups=groups,ranks_per_component_group=ranks_per_group,
                       component_column_boundaries=components,subgroup_row_boundaries=cuts,
                       subgroup_setup_s=max(r['group_setup_s'] for r in results),
@@ -74,4 +78,5 @@ class ComponentGroupWorld(CoupledWorld):
                       max_true_relative_l2=max(r['norm'] for r in results),
                       max_local_scaled_defect=max(r['scaled_defect'] for r in results),
                       solve_and_exchange_s=perf_counter()-started)
+        copy_to_record(record, merged)
         return final,exported,{name:max(r[name] for r in results) for name in ('rhs_s','solve_s','check_s')}

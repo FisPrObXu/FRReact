@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=FRReact Desktop
+Name[zh_CN]=FRReact 科研桌面
+Comment=Native Qt research desktop for FRReact
+Comment[zh_CN]=FRReact 原生 Qt 科研工作台
+Exec="@INSTALL_DIR@/bin/frreact" desktop
+Path=@INSTALL_DIR@
+Icon=@INSTALL_DIR@/frreact_desktop/assets/FRReact.png
+Terminal=false
+Categories=Science;Education;
+StartupWMClass=frreact-desktop

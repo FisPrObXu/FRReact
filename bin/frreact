@@ -2,8 +2,15 @@
 # FRReact unified entry point.
 #
 #   frreact desktop [args...]   native Qt desktop application (official UI)
+#   frreact chemistry FILE      check chemistry settings or load a GEMS3K list
+#   frreact chemistry ht --temperature C --pressure-mpa P [--source NAME] [--export FILE]
+#   frreact exchange ACTION     freeze, run or resume a two-cell exchange
 #   frreact check-input FILE   validate a frozen CT experiment without scheduling
+#   frreact check-model FILE   validate modeling decisions via panel+queue gates
 #   frreact native ACTION FILE run, status, pause or resume a frozen CT experiment
+#   frreact native rm-ht prepare|run|submit|start|status|pause|resume|resume-series  high-temperature PhreeqcRM CT histories
+#   frreact native gem-status | gem-start | gem-pause ID | gem-resume ID
+#   frreact native gem-check-handoff ID... | gem-resume --handoff RECEIPT ID...
 #   frreact python [...]        research Python with the FRReact environment
 #   frreact test                desktop core tests (unittest)
 #   frreact verify [--output NEW.json]   synthetic method checks (NumPy and SciPy)
@@ -12,13 +19,42 @@ set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "$0")/.." && pwd)"
 
 usage() {
-  sed -n '2,10p' "$ROOT/bin/frreact" | sed 's/^# \{0,1\}//'
+  sed -n '2,/^#   frreact --help/p' "$ROOT/bin/frreact" | sed 's/^# \{0,1\}//'
+}
+
+chemistry_environment() {
+  local runtime="$ROOT/var/runtime" gems="$ROOT/var/runtime/chemistry/gems3k"
+  if [[ -r "$gems/lib/libfrreact_gems3k.so" && -z "${FRREACT_GEMS3K_BRIDGE:-}" ]]; then
+    export FRREACT_GEMS3K_BRIDGE="$gems/lib/libfrreact_gems3k.so"
+  fi
+  if [[ -n "${FRREACT_GEMS3K_BRIDGE:-}" ]]; then
+    export LD_LIBRARY_PATH="$(dirname "$FRREACT_GEMS3K_BRIDGE")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  fi
+  if [[ -r "$gems/lib/libfrreact_residual.so" ]]; then
+    export FRREACT_RESIDUAL="${FRREACT_RESIDUAL:-$gems/lib/libfrreact_residual.so}"
+  fi
+  export PYTHONPATH="$ROOT:$ROOT/frreact_core:$ROOT/.pydeps${PYTHONPATH:+:$PYTHONPATH}"
+  local rm_dir="$runtime/native-build/v192rc3/phreeqcrm_runtime"
+  if [[ -d "$rm_dir" ]]; then export PYTHONPATH="$PYTHONPATH:$rm_dir"; fi
+  if [[ -d "$runtime/petsc/distributed-3.26.1" ]]; then
+    export PETSC_DIR="${PETSC_DIR:-$runtime/petsc/distributed-3.26.1}"
+    export LD_LIBRARY_PATH="$PETSC_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    export PYTHONPATH="$PYTHONPATH:$runtime/petsc/venv/lib/python3.12/site-packages"
+  fi
 }
 
 case "${1:-desktop}" in
   desktop|qt)
     shift || true
+    chemistry_environment
     exec "$ROOT/frreact_desktop/launcher/frreact-desktop" "$@"
+    ;;
+  chemistry|exchange)
+    action=$1
+    shift
+    chemistry_environment
+    export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+    exec "${FRREACT_PYTHON:-$ROOT/var/runtime/analysis/venv/bin/python}" -B -m "frreact_desktop.tools.$action" "$@"
     ;;
   web|workbench)
     echo "网页工作台已退役：FRReact 唯一正式界面是 Qt 桌面应用。" >&2
@@ -27,6 +63,22 @@ case "${1:-desktop}" in
     ;;
   native)
     shift
+    if [[ ${1:-} == rm-ht ]]; then
+      shift
+      chemistry_environment
+      export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+      exec "$ROOT/var/runtime/analysis/venv/bin/python" -B -m frreact_desktop.tools.rm_ht "$@"
+    fi
+    if [[ ${1:-} == gem-* ]]; then
+      chemistry_environment
+      export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+      exec "$ROOT/var/runtime/analysis/venv/bin/python" -B -m frreact_desktop.tools.gem_ct "$@"
+    fi
+    key=$(basename -- "${2:-unknown}" .json)
+    if [[ ${1:-} =~ ^(execute|resume)$ && $key =~ ^[0-9a-f]{64}$ &&
+          -f "${FRREACT_DESKTOP_VAR:-$ROOT/var}/requests/native-ct/$key/capacity-binding.json" ]]; then
+      echo "Recovery needs the original registered installation." >&2; exit 3
+    fi
     exec env PYTHONPATH="$ROOT:$ROOT/.pydeps:$ROOT/frreact_core" \
       "$ROOT/var/runtime/analysis/venv/bin/python" -B -m frreact_desktop.tools.ct_execution "$@"
     ;;
@@ -35,8 +87,15 @@ case "${1:-desktop}" in
     exec env PYTHONPATH="$ROOT:$ROOT/.pydeps:$ROOT/frreact_core" \
       "$ROOT/var/runtime/analysis/venv/bin/python" -B -m frreact_desktop.tools.ct_experiment "$@"
     ;;
+  check-model)
+    shift
+    chemistry_environment
+    export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+    exec "$ROOT/var/runtime/analysis/venv/bin/python" -B -m frreact_desktop.tools.model_decisions "$@"
+    ;;
   python|py)
     shift || true
+    chemistry_environment
     exec "$ROOT/var/runtime/analysis/venv/bin/python" -B "$@"
     ;;
   verify)
@@ -54,8 +113,17 @@ case "${1:-desktop}" in
   test)
     shift || true
     cd "$ROOT"
-    exec env PYTHONPATH="$ROOT:$ROOT/.pydeps:$ROOT/frreact_core" \
-      QT_QPA_PLATFORM=offscreen "$ROOT/var/runtime/analysis/venv/bin/python" \
+    chemistry_environment
+    fixtures="$ROOT/var/runtime/chemistry/gems3k"
+    if [[ -r "${FRREACT_GEMS3K_BRIDGE:-}" ]]; then
+      if [[ -r "$fixtures/calc/system.lst" ]]; then
+        export FRREACT_CALC_LIST="${FRREACT_CALC_LIST:-$fixtures/calc/system.lst}"
+      fi
+      if [[ -r "$fixtures/series1/series1-dat.lst" ]]; then
+        export GEM_LIST="${GEM_LIST:-$fixtures/series1/series1-dat.lst}"
+      fi
+    fi
+    exec env QT_QPA_PLATFORM=offscreen "$ROOT/var/runtime/analysis/venv/bin/python" \
       -m frreact_desktop.tools.run_desktop_tests "$@"
     ;;
   -h|--help|help)

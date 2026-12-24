@@ -21,6 +21,8 @@ from pathlib import Path
 
 # frreact_desktop/paths.py -> FRReact/ (the main checkout)
 FRREACT_HOME = Path(__file__).resolve().parents[1]
+
+
 RUNTIME_HOME = Path(os.environ.get("FRREACT_RUNTIME_ROOT") or FRREACT_HOME).resolve()
 
 DESKTOP_HOME = Path(

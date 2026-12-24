@@ -25,6 +25,7 @@ class Manager(unittest.TestCase):
     def setUp(self):
         from frreact_desktop.ui.context import AppContext
         from frreact_desktop.ui.compute_manager import ComputeManagerPage
+        from PySide6.QtCore import QCoreApplication, QEvent
         tmp=TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root=Path(tmp.name)
@@ -38,6 +39,8 @@ class Manager(unittest.TestCase):
                                         grid=str(size),kind='synthetic',status='COMPLETED'))
         with patch('frreact_desktop.ui.compute_manager.frreact_source_root',return_value=self.root):
             self.page=ComputeManagerPage(self.context)
+        self.addCleanup(QCoreApplication.sendPostedEvents, None, QEvent.DeferredDelete)
+        self.addCleanup(self.page.deleteLater)
         self.addCleanup(self.page.close)
 
     def test_sort_and_delete(self):
@@ -53,12 +56,124 @@ class Manager(unittest.TestCase):
         with patch.object(QInputDialog,'getText',return_value=('',False)):
             self.page.delete_button.click()
         self.assertIsNotNone(self.catalog.get_run('c'))
-        with patch.object(QInputDialog,'getText',return_value=('删除',True)):
+        with patch.object(QInputDialog,'getText',return_value=('delete',True)):
             self.page.delete_button.click()
         self.assertIsNone(self.catalog.get_run('c'))
         self.assertEqual(table.rowCount(),2)
         self.assertFalse(self.page.delete_button.isEnabled())
         self.assertFalse(self.page.detail.toPlainText())
+
+    def test_creation_time_in_results_compute_and_live_queue(self):
+        from datetime import datetime
+        from PySide6.QtCore import Qt
+        from frreact_desktop.core.rm_ht_queue import SOLVER
+        from frreact_desktop.ui.results_explorer import ResultsExplorer
+        from frreact_desktop.ui.language import english
+        # Local dates differ from UTC dates. IDs and update order cannot sort these rows.
+        dates={'a':'2026-12-23T22:03:04+00:00','b':'2026-12-24T05:03:04+08:00','c':None}
+        for key,stamp in dates.items():
+            self.catalog.execute("UPDATE runs SET created=?,solver=?,output_dir=? WHERE id=?",
+                                 (stamp,SOLVER,str(self.root/key),key))
+        with patch('frreact_desktop.ui.compute_manager.frreact_source_root',return_value=self.root):
+            self.page.refresh()
+        results=ResultsExplorer(self.context)
+        self.addCleanup(results.deleteLater)
+        self.addCleanup(results.close)
+        results.scope.setCurrentIndex(results.scope.findData('all'))
+        results.refresh()
+        for table,position in ((self.page.table,2),(self.page.schedule,3),(results.table,2)):
+            col=table.horizontalHeader().logicalIndex(position)
+            self.assertEqual(table.horizontalHeaderItem(col).text(),'创建时间')
+            self.assertEqual(english(table.horizontalHeaderItem(col).text()),'Created')
+            table.sortItems(col, Qt.AscendingOrder)
+            self.assertEqual([table.item(i,0).data(Qt.UserRole) for i in range(table.rowCount())],
+                             ['b','a','c'])
+            for i,key in enumerate(('b','a')):
+                expected=datetime.fromisoformat(dates[key]).astimezone()
+                self.assertEqual(table.item(i,col).text(),expected.strftime('%Y-%m-%d %H:%M:%S'))
+                self.assertEqual(table.item(i,col).data(Qt.UserRole),expected.timestamp())
+            self.assertEqual(table.item(2,col).text(),'—')
+            table.sortItems(col,Qt.DescendingOrder)
+            self.assertEqual(table.item(1,0).data(Qt.UserRole),'a')
+
+    def test_failed_run_keeps_creation_date_after_rescan(self):
+        from PySide6.QtWidgets import QDialog, QTableWidget
+        from frreact_desktop.ui.results_explorer import ResultsExplorer
+        row=self.catalog.get_run("a")
+        self.catalog.execute("UPDATE runs SET created=? WHERE id='a'", ("2026-12-23T02:03:04",))
+        self.catalog.upsert_run(Run(id="a",name=row["name"],project_id=row["project_id"],
+                                    status="FAILED",created="2026-12-24T05:06:07"))
+        results=ResultsExplorer(self.context)
+        self.addCleanup(results.close)
+        with patch.object(QDialog,"exec",autospec=True,return_value=0):
+            results._show_failures()
+        table=results.findChild(QDialog).findChild(QTableWidget)
+        self.assertEqual(table.rowCount(),1)
+        col=table.horizontalHeader().logicalIndex(2)
+        self.assertEqual(table.item(0,col).text(),"2026-12-23 02:03:04")
+
+    def test_reorder_waiting_by_id_when_sorted_and_preserve_running(self):
+        from PySide6.QtCore import Qt
+        from frreact_desktop.core import rm_ht_queue as queue
+        for i,key in enumerate("abc"):
+            self.catalog.execute("UPDATE runs SET status=?,solver=?,params_json=?,output_dir=? WHERE id=?",
+                ("RUNNING" if not i else "QUEUED",queue.SOLVER,
+                 json.dumps(dict(dispatch=dict(priority=i,kind='rm-ht'),input=dict(sha256='keep'))),str(self.root/key),key))
+        with patch('frreact_desktop.ui.compute_manager.frreact_source_root',return_value=self.root):
+            self.page.refresh()
+            table=self.page.schedule
+            table.sortItems(1,Qt.DescendingOrder)
+            self.page.select_runs(['c'])
+            self.assertTrue(self.page.move_up.isEnabled())
+            self.assertFalse(self.page.move_down.isEnabled())
+            self.page.move_up.click()
+            self.assertEqual(self.page.run_ids(),['c'])
+            self.assertEqual([table.item(i,0).text() for i in range(3)],['▶','1','2'])
+            self.assertEqual([table.item(i,0).data(Qt.UserRole) for i in range(3)],list('acb'))
+            self.assertEqual(queue.head(queue.rows(self.catalog))['id'],'a')
+            self.assertEqual(self.catalog.run_params('c')['input'],dict(sha256='keep'))
+            with self.assertRaises(ValueError):
+                queue.move(self.catalog,'c',1,['b','c'])
+            with self.assertRaises(ValueError):
+                queue.move(self.catalog,'a',1,['c','b'])
+            self.page.move_down.click()
+            self.page.refresh()
+            self.assertEqual(self.page._waiting[queue.SOLVER],list('bc'))
+            self.catalog.execute("UPDATE runs SET status='COMPLETED' WHERE id='a'")
+            self.assertEqual(queue.head(queue.rows(self.catalog))['id'],'b')
+
+    def test_series_waits_for_success_and_rolls_back_on_invalid_input(self):
+        from frreact_desktop.core import rm_ht_queue as queue
+        for key in "abc":
+            self.catalog.execute("UPDATE runs SET status='PAUSED', solver=?,identity_hash=?,params_json=? WHERE id=?",
+                (queue.SOLVER,key,json.dumps(dict(dispatch=dict(priority=0))),key))
+            (self.root/key).mkdir()
+            (self.root/key/'pause-after-commit').write_text('saved')
+        with patch.object(queue,'ROOT',self.root),patch.object(queue,'registered'),patch.object(queue,'wake') as wake, \
+             patch.object(queue.gem_queue,'global_pause',return_value=self.root/'global'), \
+             patch('geochemistry.v250.rm_ht_plan.verify') as verify:
+            verify.side_effect=[True, ValueError('bad input')]
+            with self.assertRaises(ValueError):
+                queue.resume_series(self.catalog,list('bac'))
+            self.assertTrue(all(r['status']=='PAUSED' for r in queue.rows(self.catalog)))
+            self.assertTrue(all((self.root/key/'pause-after-commit').exists() for key in 'abc'))
+            wake.assert_not_called()
+            verify.side_effect=None
+            queue.resume_series(self.catalog,list('bac'))
+            wake.assert_called_once()
+            self.assertEqual(queue.head(queue.rows(self.catalog))['id'],'b')
+            with self.assertRaises(ValueError):
+                queue.move(self.catalog,'a',-1,list('bac'))
+            self.catalog.execute("UPDATE runs SET status='RUNNING' WHERE id='b'")
+            queue.move(self.catalog,'c',-1,list('ac'))
+            self.assertEqual([r['id'] for r in queue.rows(self.catalog)],list('bca'))
+            for status in ('FAILED','PAUSED'):
+                self.catalog.execute("UPDATE runs SET status=? WHERE id='b'",(status,))
+                self.assertIsNone(queue.head(queue.rows(self.catalog)))
+            self.catalog.execute("UPDATE runs SET status='QUEUED' WHERE id='b'")
+            self.assertEqual(queue.head(queue.rows(self.catalog))['id'],'b')
+            self.catalog.execute("UPDATE runs SET status='COMPLETED' WHERE id='b'")
+            self.assertEqual(queue.head(queue.rows(self.catalog))['id'],'c')
 
     def test_schedule_seconds(self):
         from PySide6.QtCore import Qt
@@ -76,6 +191,7 @@ class Manager(unittest.TestCase):
         from frreact_desktop.ui.geo_start import StartHistory
         with patch.object(geo_request,'VAR_DIR',self.root),patch.object(geo_request,'preparation',return_value={'sample':'sample'}):
             dialog=StartHistory({})
+            self.addCleanup(dialog.deleteLater)
             self.addCleanup(dialog.close)
             dialog.start.setEnabled(True)
             dialog.path=self.root

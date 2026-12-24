@@ -118,6 +118,22 @@ class ModelWindowManager(QObject):
             window.raise_()
             window.activateWindow()
 
+    def close_session(self) -> bool:
+        """Remember the open revisions and honour a cancelled editor close."""
+        if not self.windows:
+            return True
+        self._save_state()
+        self._ending_session = True
+        try:
+            for window in list(self.windows):
+                if not window.close():
+                    return False
+            return True
+        finally:
+            self._ending_session = False
+            if self.windows:
+                self._save_state()
+
     def close_all(self) -> None:
         for window in list(self.windows):
             window.close()
@@ -134,6 +150,8 @@ class ModelWindowManager(QObject):
             self.windows.remove(window)
 
     def _save_state(self) -> None:
+        if getattr(self, "_ending_session", False):
+            return
         payload = {"schema": "frreact.model-windows/1", "windows": []}
         for window in self.windows:
             update = window.page.undo_stack.isClean() and not window.page.is_dirty()

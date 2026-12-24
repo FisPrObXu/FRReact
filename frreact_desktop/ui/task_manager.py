@@ -135,8 +135,8 @@ class TaskManager(QWidget):
             budget = self.context.probe.budget()
         except Exception:  # noqa: BLE001
             return
-        text = (f"资源：{budget.cores_available}/{budget.cores_total} 核空闲 · "
-                f"{budget.memory_available_gb:.0f} GB 可用")
+        text = (f"负载估计 {budget.cores_available}/{budget.cores_total} 核可用 · "
+                f"可用内存 {budget.memory_available_gb:.0f} GB")
         if budget.campaign_active:
             text += f" · 生产任务运行中（{budget.campaign_note}）"
         self.resource_label.setText(text)

@@ -7,6 +7,7 @@ from math import isfinite
 import re
 
 from geochemistry.rc3.fluids import ATM_PA, database
+from geochemistry.rc3.database_input import phreeqc_database
 from geochemistry.rc3.raw_totals import normalize_native_input
 
 
@@ -67,7 +68,8 @@ class AqueousEngine:
             raise RuntimeError('IPhreeqc 初始化失败')
         try:
             path,self.database_sha256 = database(database_id)
-            self.call('LoadDatabase',bytes(path))
+            with phreeqc_database(path) as loadable:
+                self.call('LoadDatabase',bytes(loadable))
             self.call('SetDumpStringOn',1)
             self.call('SetSelectedOutputStringOn',1)
         except BaseException:

@@ -19,6 +19,28 @@ def is_preparation(spec):
     return bool(spec.get("pre_equilibrium") and spec.get("comparison_input") and spec.get("stages"))
 
 
+def registration_view(spec,run):
+    """Join a desktop-origin history to its verified companion registration."""
+    if 'a0' in spec:
+        return spec
+    params=json.loads(run['params_json'])
+    source=checked_record(params['input'])
+    parent=Path(params['physical_plan']['package']).parent
+    record=json.loads((parent/'sample.json').read_bytes())
+    origin=record['desktop_origin']
+    if not (origin['run_id']==run['id'] and origin['project_id']==run['project_id']
+            and origin['identity']==source['identity']==run['identity_hash']
+            and origin['model_revision_id']==source['model_revision_id']==run['model_revision_id']
+            and origin['input_sha256']==params['input']['sha256'] and source['model']==spec
+            and record['phases']==[m['name'] for m in spec['minerals']]
+            and Path(record['a0']['path']).resolve()==(parent/'a0.json').resolve()
+            and all(spec['solutions'][r['id']]['source']==r and
+                    r['raw_sha256']==params['physical_plan']['fluid_identity'][k]['raw_sha256']
+                    for k,r in record['fluids'].items())):
+        raise ValueError('桌面修订、配方与地史登记不符')
+    return record
+
+
 def preparation(spec):
     record = checked_record(spec["comparison_input"])
     feeds = record["fluids"]

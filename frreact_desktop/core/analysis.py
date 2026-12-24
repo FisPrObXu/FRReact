@@ -109,6 +109,9 @@ def reader_for(catalog: Catalog, field_set_id: str) -> FieldReader:
         return FieldReader(path, info)
     meta = json.loads(row.get("meta_json") or "{}")
     if meta.get("npz_views"):
+        if meta.get("gem_checkpoint"):
+            from .gem_fields import registered
+            registered(catalog,row["run_id"],field_set_id)
         if meta.get("accepted_checkpoint"):
             from .accepted_fields import digest
             if not Path(path).is_file() or digest(Path(path)) != meta.get("sha256"):

@@ -19,6 +19,20 @@ def years(seconds):
     return "—" if seconds is None else f"{seconds/YEAR:.7f}".rstrip("0").rstrip(".") + " 年"
 
 
+def recipe_for(spec,plan,key):
+    recipe=spec.get("fluids",{}).get(key)
+    if recipe is not None:
+        return recipe
+    identity=plan.get("fluid_identity",{}).get(key,{})
+    digest=identity.get("raw_sha256")
+    matches={stage["fluid"] for stage in spec.get("stages",[])
+             if digest and stage.get("prepared_solution_sha256")==digest
+             and stage.get("fluid") in spec.get("solutions",{})}
+    if len(matches)!=1:
+        raise ValueError(f"{key} 供液摘要与模型修订不匹配")
+    return dict(id=matches.pop(),source_row=identity.get("source",""))
+
+
 def stages(plan, live, spec):
     """Pending cases can have only the registered durations and recipes."""
     identities = plan.get("fluid_identity", {})
@@ -26,7 +40,7 @@ def stages(plan, live, spec):
     clock = 0
     for i, step in enumerate(plan["schedule"], 1):
         key = step["fluid"]
-        recipe = spec["fluids"][key]
+        recipe = recipe_for(spec,plan,key)
         identity = identities.get(key, recipe)
         start = step.get("start_s", clock)
         clock = step["end_s"] if "end_s" in step else start + step["duration_s"]
@@ -192,19 +206,27 @@ class RegisteredDesign(QWidget):
             f"已接受 {years(live['accepted_clock_s'])} / {years(live['target_s'])}      "
             f"试算至 {years(live.get('attempted_end_s'))}      "
             f"截止 {self.params['cutoff'][:19].replace('T',' ')}")
-        data = list(stages(plan,live,spec))
+        try:
+            data = list(stages(plan,live,spec))
+        except (KeyError,ValueError,TypeError) as exc:
+            self.table.setRowCount(0)
+            self.detail.clear()
+            self.summary.setText(f"工单 {run['id']} 的阶段无法核对 · {exc}")
+            self.select_field()
+            return
         self.table.blockSignals(True)
         self.table.setRowCount(len(data))
         for i, items in enumerate(data):
             for col,value in enumerate(items):
                 self.table.setItem(i,col,QTableWidgetItem(value))
-            self.table.item(i,1).setToolTip(spec["fluids"][items[0]].get("source_row",""))
+            self.table.item(i,1).setToolTip(recipe_for(spec,plan,items[0]).get("source_row",""))
         self.table.blockSignals(False)
         self.table.selectRow(max(0, (live.get("stage") or 1)-1))
         clock = plan.get("clock", {})
         dt = (f"外层步长 {clock['minimum_s']/86400:g} 至 {clock['maximum_s']/86400:g} 天"
               if clock else "未启动")
-        phases = "、".join(escape(p) for p in spec["phases"])
+        names = spec.get("phases") or [m["name"] for m in spec["minerals"]]
+        phases = "、".join(escape(p) for p in names)
         self.detail.setHtml(
             f"<p><b>模型</b>　{escape(str(name))}　·　网格 {escape(str(run['grid']))}³　·　"
             f"观测对照 {escape(str(live['observation_stage']))} 末　·　A0 {escape(live['a0'])}</p>"
@@ -213,7 +235,7 @@ class RegisteredDesign(QWidget):
             f"<p><b>求解</b>　{escape(live['backend'])} + PhreeqcRM　·　计划 {live['mpi_ranks']} 个 MPI 进程"
             f"，{live['component_groups']} 组　·　当前 {live.get('active_ranks',0)} 个进程　·　"
             f"{escape(live['transport'])}　·　{dt}</p>"
-            f"<p><b>矿相（{len(spec['phases'])}）</b>　{phases}</p>"
+            f"<p><b>矿相（{len(names)}）</b>　{phases}</p>"
             f"<p><b>耦合</b>　{escape(plan.get('coupling_strategy','执行时核对'))}　·　"
             f"界面水消元{'开启' if live.get('condense_films') else '关闭'}"
             "</p>"
