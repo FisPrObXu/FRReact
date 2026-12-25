@@ -1,3 +1,5 @@
+<img align="right" src="frreact_desktop/assets/FRReact.png" alt="FRReact logo" width="112" height="112">
+
 # FRReact
 
 **FRReact: A multiscale framework for coupled fluid-rock reactive transport**
