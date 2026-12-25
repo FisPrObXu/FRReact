@@ -1,22 +1,21 @@
-<img align="right" src="frreact_desktop/assets/FRReact.png" alt="FRReact logo" width="112" height="112">
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/frreact-banner-dark.png">
+    <img src="docs/assets/brand/frreact-banner-light.png" alt="FRReact — Fluid–Rock Reactive Transport Simulator (流体—岩石反应输运模拟平台)" width="100%">
+  </picture>
+</p>
 
-# FRReact
+<h1 align="center">FRReact 2.5.33</h1>
 
-**FRReact: A multiscale framework for coupled fluid-rock reactive transport**
+FRReact simulates how fluids move through rock and how mineral dissolution and precipitation change the pore network. The desktop workbench lets you set up a model from CT data, inspect 3D fields and compare stages of a simulation in English or Chinese.
 
-Software by Jingbo Xu, School of Earth Science and Engineering, Nanjing University.
+## Download the desktop preview
 
-## Desktop preview · 24 December 2026
+**[Ubuntu 24.04 (.deb)](https://github.com/FisPrObXu/FRReact/releases/download/v2.5.33-preview.20261224/FRReact-ubuntu-amd64.deb)** · **[Windows x64 (.exe)](https://github.com/FisPrObXu/FRReact/releases/download/v2.5.33-preview.20261224/FRReact-Setup.exe)** · [Source (.zip)](https://github.com/FisPrObXu/FRReact/releases/download/v2.5.33-preview.20261224/FRReact-source.zip) · [SHA-256 checksums](https://github.com/FisPrObXu/FRReact/releases/download/v2.5.33-preview.20261224/SHA256SUMS) · [Release notes](https://github.com/FisPrObXu/FRReact/releases/tag/v2.5.33-preview.20261224)
 
-| Platform | Download | Requirements |
-| --- | --- | --- |
-| Ubuntu | [Debian package](https://github.com/FisPrObXu/FRReact/releases/download/v2.5.33-preview.20261224/FRReact-ubuntu-amd64.deb) | Ubuntu 24.04 x86-64 |
-| Windows | [Windows installer](https://github.com/FisPrObXu/FRReact/releases/download/v2.5.33-preview.20261224/FRReact-Setup.exe) | Windows x64 with WSL 2, WSLg and Ubuntu 24.04 |
-| Source | [Desktop source ZIP](https://github.com/FisPrObXu/FRReact/releases/download/v2.5.33-preview.20261224/FRReact-source.zip) | Python 3.12 and dpkg-deb for packaging |
+The **24 December 2026** preview runs on Ubuntu 24.04 x86-64. The Windows installer requires **WSL 2, WSLg and Ubuntu 24.04**. Verify the checksum before installation.
 
-Check the [SHA-256 sums](https://github.com/FisPrObXu/FRReact/releases/download/v2.5.33-preview.20261224/SHA256SUMS) before installation. See the [release notes](https://github.com/FisPrObXu/FRReact/releases/tag/v2.5.33-preview.20261224), [English guide](docs/FRREACT_USER_MANUAL_EN.md) or [中文手册](docs/FRREACT_USER_MANUAL_CN.md).
-
-FRReact couples fluid transport, aqueous chemistry and mineral reactions. This build contains the Qt research workbench, English and Chinese UI, source for both engine adapters, and synthetic regression tests. All paths launch the same `bin/frreact`. See [software terms](LICENSES.md) and [MIT license](LICENSE).
+[English guide](docs/FRREACT_USER_MANUAL_EN.md) · [中文手册](docs/FRREACT_USER_MANUAL_CN.md)
 
 ## Ubuntu 24.04 x86-64
 
@@ -35,10 +34,22 @@ Check the published SHA-256 before opening the unsigned preview. Run `FRReact-Se
 
 ## Data and scope
 
+The preview includes the Qt workbench, source code for both chemistry engine adapters and synthetic regression tests. All launchers use `bin/frreact`.
+
 Both installers preserve existing projects. The application, virtual environment and user data reside in `~/.local/share/frreact` in Linux. Repeating setup retries an interrupted dependency install. A different existing build blocks replacement. Back up the whole directory including user data before changing versions. Removing the Debian package or Windows shortcut leaves this directory intact.
 
 This preview covers desktop installation. Native PETSc/MPI, PhreeqcRM, GEMS3K, thermodynamic data, registered input packages and production services require separate provisioning and qualification. No research data, registered jobs, credentials or checkpoints are distributed. Do not use the preview as a replacement for a running production installation.
 
 ## Build
 
+Building the desktop packages requires Python 3.12 and dpkg-deb.
+
 Run `python3 packaging/build.py` on Ubuntu with dpkg-deb, then `packaging\build-windows.ps1` in Windows PowerShell with the .NET Framework compiler. Outputs go to `dist/desktop-preview`. The source archive uses an explicit file list. After setup, run `QT_QPA_PLATFORM=offscreen bin/frreact python -m unittest discover -s tests/desktop` from the installed directory.
+
+## Author and manuscript
+
+Software by Jingbo Xu, School of Earth Science and Engineering, Nanjing University.
+
+**FRReact: A multiscale framework for coupled fluid-rock reactive transport**
+
+[Software terms](LICENSES.md) · [MIT license](LICENSE)
