@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "Please cite the software version used in your work."
 type: software
 title: FRReact
-version: "2.5.33"
+version: "1.0"
 authors:
   - family-names: Xu
     given-names: Jingbo

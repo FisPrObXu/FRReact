@@ -8,23 +8,28 @@ orientation, physical coordinates).
 
 Mouse interaction is implemented against the VTK camera; clicking a voxel casts
 a ray in index space and reads the *stored* value of the first visible cell above
-the display threshold.
+the display threshold. Isosurface picking reports the intersected level instead.
 """
 from __future__ import annotations
 
 import json
+import weakref
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import Qt, QPointF, Signal
+from PySide6.QtCore import Qt, QPointF, QSignalBlocker, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtWidgets import (
     QCheckBox, QColorDialog, QComboBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
-    QPushButton, QSlider, QVBoxLayout, QWidget,
+    QPushButton, QSlider, QSplitter, QVBoxLayout, QWidget,
 )
 
 from ..core.analysis import reader_for, variable_rows
 from ..core.fields import FieldReader
+from ..core import spatial_layers
+from .isosurface import IsosurfaceControls
+from .plot_style import PlotStyleDialog
+from .region_opacity import RegionOpacity
 from ..core.color_scale import display_scale, tick_format
 
 COLORMAPS = {
@@ -56,11 +61,15 @@ class Canvas(QWidget):
 
     def __init__(self, page: "View3DPage"):
         super().__init__()
-        self.page = page
+        # The owning page already retains its canvas. Do not let a Python
+        # reference cycle defer Qt/VTK teardown to cyclic garbage collection.
+        self.page = weakref.proxy(page)
         self._image = QImage()
         self._last = QPointF()
         self._pressed = False
         self._moved = 0.0
+        self._resize = QTimer(self, singleShot=True, interval=80)
+        self._resize.timeout.connect(self._refresh_size)
         self.setMinimumSize(220, 140)
         self.setMouseTracking(True)
         self.setStyleSheet("background:#111827;")
@@ -68,6 +77,16 @@ class Canvas(QWidget):
     def set_image(self, image: QImage) -> None:
         self._image = image
         self.update()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._resize.start()
+
+    def _refresh_size(self):
+        if self.isVisible() and self.page._image_data is not None:
+            wanted = (max(320, self.width()), max(240, self.height()))
+            if self.page.render_window.GetSize() != wanted:
+                self.page._render_scene()
 
     def paintEvent(self, event) -> None:  # noqa: N802
         painter = QPainter(self)
@@ -101,6 +120,8 @@ class Canvas(QWidget):
         if self._pressed and self._moved < 4:
             self.page.probe_at(event.position().x(), event.position().y())
         self._pressed = False
+        if self._moved and self.page.mode_combo.currentData() == "isosurface":
+            self.page._render_scene()
 
     def wheelEvent(self, event) -> None:  # noqa: N802
         self.page.zoom(1.0 + event.angleDelta().y() / 1200.0)
@@ -109,6 +130,7 @@ class Canvas(QWidget):
 class View3DPage(QWidget):
     #: emitted when the user changes the camera (for optional multi-view sync)
     cameraMoved = Signal()
+    variableChanged = Signal()
 
     def __init__(self, context, parent: QWidget | None = None, *, comparison=False):
         super().__init__(parent)
@@ -123,6 +145,14 @@ class View3DPage(QWidget):
         self._run_id = ""
         self._display_stride = 1
         self._displayed_field_id = ""
+        self._field_meta = {}
+        self._plan = {}
+        self._flow_source = ""
+        self._velocity = None
+        self._velocity_key = ""
+        self._region_grid = None
+        self._loaded = None
+        self._component_key = ""
         self._streamlines_enabled = False
         self._streamlines_polydata = None
         self._streamlines_roi_local = False
@@ -146,10 +176,11 @@ class View3DPage(QWidget):
         self.field_combo = QComboBox()
         self.field_combo.setMinimumWidth(200)
         self.variable_combo = QComboBox()
-        self.variable_combo.setMinimumWidth(190)
+        self.variable_combo.setMinimumWidth(235)
         self.component_combo = QComboBox()
         self.component_combo.setMinimumWidth(100)
         self.mode_combo = QComboBox()
+        self.mode_combo.setMinimumWidth(136)
         for label, value in (("体渲染", "volume"), ("等值面", "isosurface"),
                              ("正交剖切", "slices"), ("yz 单层", "yz")):
             self.mode_combo.addItem(label, value)
@@ -158,7 +189,7 @@ class View3DPage(QWidget):
             self.colormap_combo.addItem(name, name)
         self.colormap_combo.setCurrentText("viridis")
         self.class_combo = QComboBox()
-        self.class_combo.setMinimumWidth(90)
+        self.class_combo.setMinimumWidth(130)
         self.class_combo.addItem("全部类别", None)
         self.class_label = QLabel("类别")
         self.field_label = QLabel("运行/场")
@@ -202,22 +233,34 @@ class View3DPage(QWidget):
             slider.setToolTip("从此轴低端向内切入，单位为原生体元。0 保留整个方向。")
             slider.valueChanged.connect(self._clip_changed)
         sliders.addWidget(self.clip_controls)
+        self.iso = IsosurfaceControls()
+        self.iso.changed.connect(self._render_current)
+        sliders.addWidget(self.iso)
         self.pore_button = QPushButton("孔隙着色")
         self.pore_button.setEnabled(False)
         self.pore_button.setToolTip("显示已登记的孔隙候选掩膜或孔隙率空间场")
         self.pore_button.clicked.connect(self._show_colored_pores)
         sliders.addWidget(self.pore_button)
-        self.opacity_slider = QSlider(Qt.Horizontal)
-        self.opacity_slider.setRange(5, 100)
-        self.opacity_slider.setValue(60)
-        self.opacity_slider.setMaximumWidth(120)
-        sliders.addWidget(QLabel("不透明度"))
-        sliders.addWidget(self.opacity_slider)
+        self.interpolation_combo = QComboBox()
+        self.interpolation_combo.addItem("平滑插值", "smooth")
+        self.interpolation_combo.addItem("最近邻", "nearest")
+        self.interpolation_combo.setToolTip(
+            "平滑插值只改变显示。多类别同时显示时保留离散颜色。最近邻显示采样网格，探针始终读取原值。")
+        sliders.addWidget(self.interpolation_combo)
+        self.opacity = RegionOpacity()
+        self.opacity_slider = self.opacity.slider
+        sliders.addWidget(self.opacity)
         sliders.addStretch(1)
         self.streamlines_check = QCheckBox("显示流线")
         self.streamlines_check.setEnabled(False)
-        self.streamlines_check.setToolTip("叠加已登记的流线。有同一末态的 Darcy 速度时按速度着色。")
+        self.streamlines_check.setToolTip("此时刻没有可用的三向流量或流线。")
         sliders.addWidget(self.streamlines_check)
+        self.plot_style = PlotStyleDialog(self, COLORMAPS, comparison=self.comparison)
+        self.plot_style_button = QPushButton("色标与流线…")
+        self.plot_style_button.clicked.connect(self.opacity.dialog.hide)
+        self.plot_style_button.clicked.connect(self.plot_style.edit)
+        self.plot_style.applied.connect(self._apply_plot_style)
+        sliders.addWidget(self.plot_style_button)
         self.reset_button = QPushButton("重置视角")
         self.view_combo = QComboBox()
         self.view_combo.addItem("自由视角", None)
@@ -251,8 +294,15 @@ class View3DPage(QWidget):
         if current():
             current().changed.connect(self.control_strip.arrange)
 
+        layout.addWidget(self.iso.caption)
         self.canvas = Canvas(self)
-        layout.addWidget(self.canvas, 1)
+        self.viewport = QSplitter(Qt.Horizontal)
+        self.viewport.setChildrenCollapsible(False)
+        self.viewport.addWidget(self.canvas)
+        self.viewport.addWidget(self.opacity.dialog)
+        self.viewport.setStretchFactor(0, 1)
+        self.viewport.setSizes([850, 360])
+        layout.addWidget(self.viewport, 1)
 
         status = QHBoxLayout()
         self.info = QLabel("未加载数据")
@@ -272,15 +322,18 @@ class View3DPage(QWidget):
 
         self._init_scene()
         self._show_mode_controls()
+        for widget in (self.component_combo, self.component_label, self.class_combo, self.class_label):
+            widget.hide()
 
         self.field_combo.currentIndexChanged.connect(self._field_changed)
-        self.variable_combo.currentIndexChanged.connect(self._render_current)
-        self.component_combo.currentIndexChanged.connect(self._render_current)
+        self.variable_combo.currentIndexChanged.connect(self._variable_changed)
+        self.component_combo.currentIndexChanged.connect(self._variable_changed)
         self.mode_combo.currentIndexChanged.connect(self._render_current)
         self.colormap_combo.currentIndexChanged.connect(self._render_current)
         self.scale_combo.currentIndexChanged.connect(self._render_current)
         self.class_combo.currentIndexChanged.connect(self._render_current)
-        self.opacity_slider.valueChanged.connect(self._render_current)
+        self.interpolation_combo.currentIndexChanged.connect(self._render_current)
+        self.opacity.changed.connect(self._render_current)
         for slider in (self.x_slider, self.y_slider, self.z_slider):
             slider.valueChanged.connect(self._slices_changed)
         self.reset_button.clicked.connect(self._reset_camera)
@@ -297,7 +350,7 @@ class View3DPage(QWidget):
         """Compact mode for side-by-side comparison panes."""
         for widget in (self.field_label, self.field_combo, self.screenshot_button,
                        self.save_view_button, self.load_view_button,
-                       self.reset_button, self.class_label, self.class_combo,
+                       self.reset_button,
                        self.grid_note, self.correspondence_button):
             widget.setVisible(not compact)
         for combo in (self.variable_combo, self.component_combo, self.mode_combo,
@@ -311,7 +364,6 @@ class View3DPage(QWidget):
             self.opacity_slider.setMinimumWidth(68)
             self.control_strip.timer.start(0)
         self.info.setVisible(not compact)
-        self.streamlines_check.setVisible(not compact)
 
     def _slice_control(self, layout: QHBoxLayout, axis: str, initial: int = 12) -> tuple[QSlider, QLabel]:
         label = QLabel(f"{axis}:")
@@ -338,12 +390,19 @@ class View3DPage(QWidget):
         self.streamlines_renderer.SetPreserveDepthBuffer(False)
         self.streamlines_renderer.SetActiveCamera(self.renderer.GetActiveCamera())
         self.streamlines_renderer.InteractiveOff()
+        # A user-positioned bar can cross the flow field. Keep both bars
+        # above the streamlines as well as the primary dataset.
+        self.legend_renderer = vtk.vtkRenderer()
+        self.legend_renderer.SetLayer(2)
+        self.legend_renderer.SetPreserveColorBuffer(True)
+        self.legend_renderer.InteractiveOff()
         self.render_window = vtk.vtkRenderWindow()
         self.render_window.SetOffScreenRendering(1)
         self.render_window.SetMultiSamples(0)
-        self.render_window.SetNumberOfLayers(2)
+        self.render_window.SetNumberOfLayers(3)
         self.render_window.AddRenderer(self.renderer)
         self.render_window.AddRenderer(self.streamlines_renderer)
+        self.render_window.AddRenderer(self.legend_renderer)
         self.render_window.SetSize(960, 640)
         self._image_data = None
         self._props: list = []
@@ -356,6 +415,9 @@ class View3DPage(QWidget):
         if self._pending_field_set != field_set_id:
             self._camera_initialised = False
         self._pending_field_set = field_set_id
+        self._field_meta = json.loads(row["meta_json"] or "{}")
+        self._region_grid = self._loaded = None
+        self._reader = None
         self._run_id = str(row["run_id"] or "")
         self._sample_geometry_note = ""
         try:
@@ -383,6 +445,7 @@ class View3DPage(QWidget):
         except (ValueError, KeyError, TypeError):
             self._sample_geometry_note = ""
         self._classes: list[float] = []
+        show_flow = self.streamlines_check.isChecked()
         self.class_combo.blockSignals(True)
         self.class_combo.clear()
         self.class_combo.addItem("全部类别", None)
@@ -393,7 +456,7 @@ class View3DPage(QWidget):
         self.streamlines_check.setChecked(False)
         self.streamlines_check.blockSignals(False)
         self._streamlines_enabled = False
-        self.streamlines_check.setEnabled(bool(self._streamline_artifacts()))
+        self.streamlines_check.setEnabled(False)
         field_index = self.field_combo.findData(field_set_id)
         self.field_combo.blockSignals(True)
         if field_index < 0:
@@ -403,6 +466,13 @@ class View3DPage(QWidget):
         self.field_combo.setCurrentIndex(field_index)
         self.field_combo.blockSignals(False)
         self._populate_variables(field_set_id)
+        try:
+            self._prepare_layers(field_set_id)
+        except Exception as exc:
+            self._clear_scene()
+            self.info.setText(f"无法读取变量：{exc}")
+            self.info.show()
+            return
         if variable:
             index = self.variable_combo.findData(variable)
             if index >= 0:
@@ -413,6 +483,10 @@ class View3DPage(QWidget):
             self.colormap_combo.blockSignals(True)
             self.colormap_combo.setCurrentText("gray")
             self.colormap_combo.blockSignals(False)
+        if show_flow and self.streamlines_check.isEnabled():
+            with QSignalBlocker(self.streamlines_check):
+                self.streamlines_check.setChecked(True)
+            self._streamlines_enabled = True
         self._render_current()
 
     def _on_field_activated(self, field_set_id: str) -> None:
@@ -445,13 +519,25 @@ class View3DPage(QWidget):
             self._clear_scene()
 
     def _clear_scene(self):
+        self.iso.clear_scene()
         self.renderer.RemoveAllViewProps()
         self.streamlines_renderer.RemoveAllViewProps()
+        self.legend_renderer.RemoveAllViewProps()
         self._props.clear()
         self._array = self._reader = self._image_data = self._image = None
+        self._values = self._array_data = self._native_array = self._alpha = None
+        self._velocity = None
         self._volume_mapper = self._streamlines_mapper = self._streamlines_polydata = None
         self._scalar_bar = self._streamlines_scalar_bar = None
         self._displayed_field_id = ""
+        self._region_grid = self._loaded = None
+        self.opacity.configure({}, {})
+        self._streamlines_enabled = False
+        with QSignalBlocker(self.streamlines_check):
+            self.streamlines_check.setChecked(False)
+            self.streamlines_check.setEnabled(False)
+        for widget in (self.component_combo, self.component_label, self.class_combo, self.class_label):
+            widget.hide()
         self._camera_initialised = False
         self.probe.clear()
         self.grid_note.clear()
@@ -459,6 +545,7 @@ class View3DPage(QWidget):
 
     def _populate_variables(self, field_set_id: str) -> None:
         rows = variable_rows(self.context.catalog, field_set_id)
+        self._units = {r["key"]: r["unit"] or "" for r in rows}
         self.variable_combo.blockSignals(True)
         self.variable_combo.clear()
         for row in rows:
@@ -486,18 +573,63 @@ class View3DPage(QWidget):
         if field_set_id:
             self.load_field_set(str(field_set_id), variable=str(self.variable_combo.currentData() or ""))
 
+    def _variable_changed(self):
+        self._render_current()
+        if self._array is not None and self.variable_combo.currentData():
+            self.variableChanged.emit()
+
+    def _prepare_layers(self, field_set_id):
+        self._reader = reader_for(self.context.catalog, str(field_set_id))
+        self._plan = spatial_layers.ct_plan(self._reader, self._field_meta)
+        self._flow_source = spatial_layers.flow_source(self._reader, self._field_meta)
+        self._velocity = None
+        self._velocity_key = ""
+        available = bool(self._flow_source or self._streamline_artifacts())
+        self.streamlines_check.setEnabled(available)
+        self.streamlines_check.setToolTip(
+            "从本场三向流量或速度追踪瞬时流线，可按 Darcy 速度或单色着色。" if self._flow_source else
+            "显示此场已登记的流线。" if available else "此时刻没有可用的三向流量或流线。")
+        if self._flow_source:
+            from .language import variable_label
+            applied = self._flow_source in ("applied", "last_applied")
+            self._velocity_key = "view_applied_darcy" if applied else "view_darcy"
+            self._units[self._velocity_key] = "m/s"
+            label = "Darcy · 输运速度 [m/s]" if applied else "Darcy · 速度 [m/s]"
+            with QSignalBlocker(self.variable_combo):
+                if self.variable_combo.findData(self._velocity_key) < 0:
+                    variable_label(self.variable_combo, label, self._velocity_key)
+
+    def _darcy(self):
+        if self._velocity is None:
+            self._velocity = spatial_layers.velocity(
+                self._reader, self._field_meta, self._plan, self._flow_source)
+        return self._velocity
+
+    def _field_values(self, key):
+        if key == self._velocity_key:
+            v = self._darcy()[0].swapaxes(0, 2)
+            return np.concatenate((np.linalg.norm(v, axis=-1, keepdims=True), v), axis=-1)
+        return np.asarray(self._reader.values(key))
+
     def _load_array(self) -> bool:
         field_set_id = self.field_combo.currentData() or self._pending_field_set
         key = self.variable_combo.currentData()
         if not field_set_id or not key:
             return False
         try:
-            reader = reader_for(self.context.catalog, str(field_set_id))
-            array = np.asarray(reader.values(str(key)), dtype=float)
+            if self._reader is None:
+                self._prepare_layers(field_set_id)
+            reader = self._reader
+            if self._loaded != (field_set_id, key):
+                self._values = self._field_values(str(key))
+                self._loaded = (field_set_id, key)
+                self._fill_components(str(key), self._values.shape[-1] if self._values.ndim == 4 else 1)
+                with QSignalBlocker(self.class_combo):
+                    self.class_combo.setCurrentIndex(0)
+            array = self._values
         except Exception as exc:  # noqa: BLE001
             self.info.setText(f"无法读取变量：{exc}")
             return False
-        self._reader = reader
         if reader.info.format == "raw" and (reader.info.spacing is None or reader.info.origin is None):
             self.info.setText("缺少体素间距或原点，当前 CT 场仅能按数组索引查看")
             return False
@@ -509,7 +641,6 @@ class View3DPage(QWidget):
             return False
         self._array = array
         self._build_image_data(reader, array, str(field_set_id))
-        self._fill_components(str(key))
         return True
 
     def _build_image_data(self, reader: FieldReader, array: np.ndarray, field_id: str) -> None:
@@ -519,7 +650,10 @@ class View3DPage(QWidget):
         shape = array.shape
         native_spacing = tuple(float(v) for v in (reader.info.spacing or (1.0, 1.0, 1.0)))
         spacing = native_spacing
-        origin = tuple(float(v) for v in (reader.info.origin or (0.0, 0.0, 0.0)))
+        origin = np.array(reader.info.origin or (0., 0., 0.), dtype=float)
+        if not (reader.info.npz_views or reader.info.raw_arrays or reader.info.point_data):
+            direction = np.asarray(reader.info.direction if reader.info.direction is not None else np.eye(3))
+            origin += direction @ (0.5 * np.asarray(native_spacing))
         native_shape = shape
         mode = str(self.mode_combo.currentData() or "volume")
         sliders = (self.x_slider, self.y_slider, self.z_slider)
@@ -533,9 +667,20 @@ class View3DPage(QWidget):
             spacing = tuple(v * stride for v in spacing)
             display_note = (f" · 显示降采样 ×{stride}（显示体元 "
                             f"{native_spacing[0] * stride:.3g} m；原生 "
-                            f"{native_shape[0]}×{native_shape[1]}×{native_shape[2]}，"
-                            "未插值伪造）")
+                            f"{native_shape[0]}×{native_shape[1]}×{native_shape[2]}）")
         shape = array.shape  # dimensions must follow the (possibly downsampled) array
+        if self._region_grid != (field_id, stride, shape):
+            try:
+                weights, roles = spatial_layers.ct_regions(reader, self._plan, stride, self._field_meta)
+                if any(w.shape != shape for w in weights.values()):
+                    weights = {}
+            except (ValueError, OSError, KeyError, TypeError) as exc:
+                self.context.notify(f"无法匹配 CT 分区，使用整体不透明度。 {exc}")
+                weights, roles = {}, {}
+            scope = (self._run_id or field_id, native_shape, native_spacing, tuple(origin),
+                     tuple(np.asarray(reader.info.direction).ravel()))
+            self.opacity.configure(weights, roles, native_shape, scope)
+            self._region_grid = (field_id, stride, shape)
         image = vtk.vtkImageData()
         image.SetDimensions(shape[0], shape[1], shape[2])
         image.SetSpacing(float(spacing[0]), float(spacing[1]), float(spacing[2]))
@@ -608,15 +753,16 @@ class View3DPage(QWidget):
     def _populate_classes(self, array: np.ndarray) -> None:
         """Offer a category filter for small integer label arrays (CT phases…)."""
         sample = np.asarray(array, dtype=float)
-        if sample.size > 200000:
-            step = max(1, int(np.sqrt(sample.size / 100000)))
-            sample = sample[::step, ::step, ::step]
         finite = sample[np.isfinite(sample)]
         values = np.unique(finite)
-        is_ct_label = self.variable_combo.currentData() in CT_LABEL_FIELDS
+        key = self.variable_combo.currentData()
+        is_ct_label = key in CT_LABEL_FIELDS
         small_integer_range = (2 <= values.size <= 32 and np.all(values == np.round(values))
                                and float(values.max()) - float(values.min()) <= 64)
-        categorical = (0 < values.size <= 32 and is_ct_label) or (small_integer_range and self._reader.info.format == "raw")
+        # Declared CT labels stay discrete even with many IDs. A small sample
+        # of raw grey intensities does not turn an intensity field into labels.
+        categorical = ((values.size > 0 and is_ct_label) or
+                       (small_integer_range and self._reader.info.format == "raw" and key != "roi_gray"))
         self._classes = values.tolist() if categorical else []
         self.class_combo.blockSignals(True)
         current = self.class_combo.currentData()
@@ -634,25 +780,62 @@ class View3DPage(QWidget):
         else:
             self.class_combo.setEnabled(False)
         self.class_combo.blockSignals(False)
+        self.class_combo.setVisible(len(self._classes) > 1)
+        self.class_label.setVisible(len(self._classes) > 1)
 
     def _selected_class(self) -> float | None:
         value = self.class_combo.currentData()
         return float(value) if value is not None else None
 
-    def _fill_components(self, key: str) -> None:
-        components: list[str] = []
-        if self._reader is not None:
-            components = self._reader.info.components.get(key, [])
-        self.component_combo.blockSignals(True)
-        self.component_combo.clear()
-        if components:
-            for name in components:
-                self.component_combo.addItem(name)
-            self.component_combo.setEnabled(True)
-        else:
-            self.component_combo.addItem("标量")
-            self.component_combo.setEnabled(False)
-        self.component_combo.blockSignals(False)
+    def _fill_components(self, key: str, count: int) -> None:
+        previous = self.component_combo.currentData() if key == self._component_key else None
+        self._component_key = key
+        with QSignalBlocker(self.component_combo):
+            self.component_combo.clear()
+            for name in self._component_names(key, count):
+                self.component_combo.addItem(name, name)
+            if previous is not None:
+                self.component_combo.setCurrentIndex(max(0, self.component_combo.findData(previous)))
+        self.component_combo.setVisible(count > 1)
+        self.component_label.setVisible(count > 1)
+
+    def _component_names(self, key, count):
+        if count <= 1:
+            return []
+        if key == self._velocity_key:
+            return ["|v|", "X", "Y", "Z"]
+        names = self._reader.info.components.get(key, [])
+        if len(names) == count:
+            return [str(n) for n in names]
+        return [f"{key}[{i}]" for i in range(count)]
+
+    def match_variable(self, source):
+        key = source.variable_combo.currentData()
+        index = self.variable_combo.findData(key)
+        if (index < 0 or self._reader is None or
+                self._units.get(key) != source._units.get(key)):
+            return False
+        component = source.component_combo.currentData()
+        if index == self.variable_combo.currentIndex() and self.component_combo.currentData() == component:
+            return True
+        try:
+            values = self._field_values(key)
+        except (KeyError, OSError, ValueError, RuntimeError):
+            return False
+        if values.ndim not in (3, 4):
+            return False
+        names = self._component_names(key, values.shape[-1] if values.ndim == 4 else 1)
+        if (component is None and names) or (component is not None and component not in names):
+            return False
+        with QSignalBlocker(self.variable_combo):
+            self.variable_combo.setCurrentIndex(index)
+        self.variable_combo.setToolTip(self.variable_combo.currentText())
+        if component is not None:
+            self._fill_components(key, len(names))
+            with QSignalBlocker(self.component_combo):
+                self.component_combo.setCurrentIndex(names.index(component))
+        self._render_current()
+        return self._array is not None
 
     # ---------------------------------------------------------------- render
     def _render_current(self) -> None:
@@ -670,22 +853,34 @@ class View3DPage(QWidget):
             self.renderer.RemoveViewProp(prop)
         self._props = []
         self._scalar_bar = None
+        self.legend_renderer.RemoveAllViewProps()
         self.streamlines_renderer.RemoveAllViewProps()
         self._volume_mapper = None
         self._streamlines_mapper = None
         self._streamlines_scalar_bar = None
         mode = self.mode_combo.currentData()
         selected_class = self._selected_class()
-        if selected_class is not None and mode != "isosurface":
-            index = self.mode_combo.findData("isosurface")
-            if index >= 0:
-                self.mode_combo.blockSignals(True)
-                self.mode_combo.setCurrentIndex(index)
-                self.mode_combo.blockSignals(False)
-                mode = "isosurface"
-                self._show_mode_controls()
-                self.context.notify("类别过滤使用等值面显示；切换“全部类别”可恢复体渲染")
+        if mode == "isosurface" and self._classes:
+            selected_class = self.iso.boundary_class(self, selected_class)
         low, high = self._scalar_range
+        self._alpha = self.opacity.alpha(self._array_data.shape, self._display_stride)
+        self._alpha[self._render_values < low] = 0.
+        if selected_class is not None:
+            self._alpha[self._array_data != selected_class] = 0.
+        elif self.variable_combo.currentData() == "pore_candidate":
+            self._alpha[self._array_data == 0] = 0.
+        # Compare the stored scalar before any scale transform or float32
+        # conversion. Even a 1e-24 signal must survive a zero-only mask.
+        if self.opacity.zero_transparent.isChecked():
+            self._alpha[self._array_data == 0.] = 0.
+        # Never interpolate category IDs. A single visible class has a
+        # constant colour, so its coverage can still be interpolated.
+        discrete = False
+        if self._classes:
+            visible = self._array_data[self._alpha > 0.]
+            discrete = bool(visible.size and visible.min() != visible.max())
+        self.interpolation_combo.setVisible(mode != "isosurface" and not discrete)
+        self._smooth_display = not discrete and self.interpolation_combo.currentData() == "smooth"
         cmap = str(self.colormap_combo.currentData())
         lookup = self._scale_table(vtk, cmap)
         color_transfer = vtk.vtkColorTransferFunction()
@@ -697,45 +892,46 @@ class View3DPage(QWidget):
             for index, rgb in enumerate(stops):
                 color_transfer.AddRGBPoint(low + (high - low) * index / max(1, len(stops) - 1),
                                            *rgb)
-        opacity = self.opacity_slider.value() / 100.0
         if mode == "volume":
+            from vtkmodules.util.numpy_support import numpy_to_vtk
+
+            # Two dependent channels keep the colour scale and opacity mask
+            # independent of one another. Normalize optical depth to the grid
+            # thickness so a stack of 25 or 60 voxels does not saturate at 5%.
+            volume_data = vtk.vtkImageData()
+            volume_data.CopyStructure(self._image_data)
+            values = self._render_values
+            if self._smooth_display:
+                values = _extend_visible_colors(values, self._alpha, volume_data.GetSpacing())
+            channels = np.column_stack((values.ravel(order="F"),
+                                        self._alpha.ravel(order="F"))).astype(np.float32)
+            volume_data.GetPointData().SetScalars(numpy_to_vtk(channels, deep=True))
             # CPU ray casting is used deliberately: it renders correctly in an
             # offscreen WSL/Xvfb context where GPU volume mappers produce an
             # empty frame.
-            if self._reader is not None and self._reader.info.format == "raw":
-                mapper = vtk.vtkSmartVolumeMapper()
-                mapper.SetInputData(self._image_data)
-                mapper.SetBlendModeToComposite()
-                if hasattr(mapper, "SetRequestedRenderModeToRayCast"):
-                    mapper.SetRequestedRenderModeToRayCast()
-            else:
-                mapper = vtk.vtkFixedPointVolumeRayCastMapper()
-                mapper.SetInputData(self._image_data)
-                mapper.SetBlendModeToComposite()
-                mapper.SetSampleDistance(float(
-                    min(self._image_data.GetSpacing()) * 0.5) or 1.0)
+            mapper = vtk.vtkFixedPointVolumeRayCastMapper()
+            mapper.SetInputData(volume_data)
+            mapper.SetBlendModeToComposite()
+            mapper.AutoAdjustSampleDistancesOff()
+            mapper.SetSampleDistance(float(min(volume_data.GetSpacing()) * 0.5) or 1.0)
             prop = vtk.vtkVolumeProperty()
+            prop.IndependentComponentsOff()
             prop.SetColor(color_transfer)
             piecewise = vtk.vtkPiecewiseFunction()
-            if self.variable_combo.currentData() == "pore_candidate":
-                piecewise.AddPoint(0., 0.)
-                piecewise.AddPoint(1., opacity)
-            else:
-                piecewise.AddPoint(low, 0.01)
-                piecewise.AddPoint(low + 0.2 * (high - low), 0.10 + 0.25 * opacity)
-                piecewise.AddPoint(low + 0.6 * (high - low), 0.35 + 0.35 * opacity)
-                piecewise.AddPoint(high, 0.65 + 0.34 * opacity)
-            if self._scale.masked:
-                piecewise.AddPoint(low - .05 * (high - low), 0.)
+            piecewise.AddPoint(0., 0.)
+            # Fixed-point interpolation can round a fully opaque sample a
+            # few units below 1. Depth correction magnifies this into speckle.
+            # Keep all lower slider stops linear and snap only the very top.
+            piecewise.AddPoint(.99, .99)
+            piecewise.AddPoint(.999, 1.)
             prop.SetScalarOpacity(piecewise)
-            spacing_ = self._image_data.GetSpacing()
-            prop.SetScalarOpacityUnitDistance(
-                max(1e-12, float(spacing_[0] + spacing_[1] + spacing_[2]) / 3.0))
+            depth = np.asarray(volume_data.GetSpacing()) * volume_data.GetDimensions()
+            prop.SetScalarOpacityUnitDistance(float(np.median(depth)))
             prop.ShadeOff()
-            if self._classes or self._scale.masked:
-                prop.SetInterpolationTypeToNearest()
-            else:
+            if self._smooth_display:
                 prop.SetInterpolationTypeToLinear()
+            else:
+                prop.SetInterpolationTypeToNearest()
             volume = vtk.vtkVolume()
             volume.SetMapper(mapper)
             volume.SetProperty(prop)
@@ -743,42 +939,9 @@ class View3DPage(QWidget):
             self._props.append(volume)
             self._volume_mapper = mapper
         elif mode == "isosurface":
-            contour = vtk.vtkFlyingEdges3D()
-            if selected_class is not None:
-                from vtkmodules.util.numpy_support import numpy_to_vtk
-
-                mask = vtk.vtkImageData()
-                mask.CopyStructure(self._image_data)
-                values = (self._array_data == selected_class).astype(np.uint8).ravel(order="F")
-                mask.GetPointData().SetScalars(numpy_to_vtk(values, deep=True))
-                contour.SetInputData(mask)
-                contour.SetValue(0, 0.5)
-            else:
-                if self._scale.masked:
-                    # Exclude cells touching invalid points so a masked zero
-                    # cannot generate a spurious isosurface in log space.
-                    valid = vtk.vtkThreshold()
-                    valid.SetInputData(self._image_data)
-                    valid.SetUpperThreshold(low)
-                    valid.SetThresholdFunction(vtk.vtkThreshold.THRESHOLD_UPPER)
-                    valid.AllScalarsOn()
-                    contour = vtk.vtkContourFilter()
-                    contour.SetInputConnection(valid.GetOutputPort())
-                else:
-                    contour.SetInputData(self._image_data)
-                contour.SetValue(0, low + 0.55 * (high - low))
-            contour.Update()
-            mapper = vtk.vtkPolyDataMapper()
-            mapper.SetInputConnection(contour.GetOutputPort())
-            mapper.SetScalarRange(low, high)
-            mapper.SetLookupTable(lookup)
-            actor = vtk.vtkActor()
-            if selected_class is not None:
-                mapper.ScalarVisibilityOff()
-                actor.GetProperty().SetColor(*lookup.GetTableValue(self._classes.index(selected_class))[:3])
-            actor.SetMapper(mapper)
-            self.renderer.AddActor(actor)
-            self._props.append(actor)
+            self.renderer.SetMaximumNumberOfPeels(16)
+            self.renderer.SetOcclusionRatio(.01)
+            self.iso.render(self, color_transfer, selected_class)
         else:
             self._add_slices(vtk, lookup, ("x",) if mode == "yz" else ("x", "y", "z"))
         if self._reader is not None and self._scale.original and not self._scale.constant:
@@ -788,35 +951,20 @@ class View3DPage(QWidget):
                 legend = _lookup_table(vtk, cmap)
                 legend.SetRange(*self._scale.limits)
             bar.SetLookupTable(legend)
-            if self._reader.info.npz_views:
-                field = self._reader.info.npz_views[str(self.variable_combo.currentData())]
-                bar.SetTitle(field["unit"].replace("³", "^3").replace("²", "^2"))
-            elif self._reader.info.format == "raw":
+            if self._reader.info.format == "raw":
                 bar.SetTitle("CT class" if self._classes else "CT intensity")
             else:
-                bar.SetTitle(next((r["unit"] for r in variable_rows(
-                    self.context.catalog, str(self.field_combo.currentData() or ""))
-                    if r["key"] == self.variable_combo.currentData()), ""))
+                unit = self._units.get(self.variable_combo.currentData(), "")
+                bar.SetTitle(unit.replace("³", "^3").replace("²", "^2"))
             if self._scale.log:
                 bar.SetTitle(f"log10 ({bar.GetTitle()})" if bar.GetTitle() else "log10")
             elif self._delta_scale:
                 bar.SetTitle("x - min  " + (bar.GetTitle() or ""))
-            bar.SetTextPad(8)
-            bar.SetPosition(0.83, 0.16)
-            bar.SetWidth(0.15)
-            bar.SetHeight(0.64)
+            self.plot_style.main_bar.configure(bar)
             bar.SetLabelFormat(tick_format(*self._scale.limits))
-            bar.SetNumberOfLabels(5)
-            bar.SetUnconstrainedFontSize(True)
-            for property_ in (bar.GetTitleTextProperty(), bar.GetLabelTextProperty(),
-                              bar.GetAnnotationTextProperty()):
-                property_.SetFontSize(15)
-                property_.ItalicOff()
-                property_.ShadowOff()
-                property_.SetColor(*self._annotation_color())
-            self.renderer.AddViewProp(bar)
-            self._props.append(bar)
+            self.legend_renderer.AddViewProp(bar)
             self._scalar_bar = bar
+            self._set_annotation_colors()
         outline = vtk.vtkOutlineFilter()
         outline.SetInputData(self._image_data)
         mapper = vtk.vtkPolyDataMapper()
@@ -857,7 +1005,37 @@ class View3DPage(QWidget):
         lookup.Build()
         return lookup
 
+    def _surface_colors(self, surface, transfer, selected, value):
+        from scipy.ndimage import map_coordinates
+        from vtkmodules.util.numpy_support import numpy_to_vtk, vtk_to_numpy
+
+        if not surface.GetNumberOfPoints():
+            return
+        points = vtk_to_numpy(surface.GetPoints().GetData())
+        direction = self._image_data.GetDirectionMatrix()
+        rotation = np.array([[direction.GetElement(i, j) for j in range(3)] for i in range(3)])
+        coords = (points - self._image_data.GetOrigin()) @ rotation / self._image_data.GetSpacing()
+        alpha = map_coordinates(self._alpha, coords.T, order=1, mode="nearest")
+        if selected is not None:
+            # The contour sits halfway between labels. Sample on the selected
+            # side even when its nearest neighbour is the excluded class.
+            support = map_coordinates((self._array_data == selected).astype(np.float32),
+                                      coords.T, order=1, mode="nearest")
+            alpha = np.divide(alpha, support, out=np.zeros_like(alpha), where=support > 0)
+        elif self.opacity.zero_transparent.isChecked():
+            # Zero samples still locate a nonzero crossing. Normalize by
+            # nonzero support so a small nonzero contour stays visible.
+            support = map_coordinates((self._array_data != 0.).astype(np.float32),
+                                      coords.T, order=1, mode="nearest")
+            alpha = np.divide(alpha, support, out=np.zeros_like(alpha), where=support > 0)
+        rgba = np.empty((len(points), 4), np.uint8)
+        rgba[:, :3] = np.rint(255 * np.asarray(transfer.GetColor(value)))
+        rgba[:, 3] = np.rint(255 * np.clip(alpha, 0., 1.))
+        surface.GetPointData().SetScalars(numpy_to_vtk(rgba, deep=True))
+
     def _add_slices(self, vtk, lookup, axes) -> None:
+        from vtkmodules.util.numpy_support import vtk_to_numpy
+
         shape = self._image_data.GetDimensions()
         positions = {"x": int(self.x_slider.value()), "y": int(self.y_slider.value()),
                      "z": int(self.z_slider.value())}
@@ -877,10 +1055,19 @@ class View3DPage(QWidget):
             colors.SetLookupTable(lookup)
             colors.SetOutputFormatToRGBA()
             colors.Update()
+            mapped = colors.GetOutput()
+            rgba = vtk_to_numpy(mapped.GetPointData().GetScalars())
+            opacity = np.take(self._alpha, index, axis="xyz".index(axis))
+            if self._smooth_display:
+                spacing = np.delete(mapped.GetSpacing(), "xyz".index(axis))
+                rgb = rgba[:, :3].reshape((*opacity.shape, 3), order="F")
+                rgb[:] = _extend_visible_colors(rgb, opacity, spacing)
+            rgba[:, 3] = np.rint(255 * opacity.ravel(order="F"))
+            mapped.GetPointData().GetScalars().Modified()
             actor = vtk.vtkImageActor()
-            actor.GetMapper().SetInputConnection(colors.GetOutputPort())
+            actor.GetMapper().SetInputData(mapped)
             actor.SetDisplayExtent(*colors.GetOutput().GetExtent())
-            actor.InterpolateOff()
+            actor.SetInterpolate(self._smooth_display)
             self.renderer.AddActor(actor)
             self._props.append(actor)
         for slider, label in ((self.x_slider, self.x_label), (self.y_slider, self.y_label),
@@ -898,17 +1085,23 @@ class View3DPage(QWidget):
         width = max(320, size.width())
         height = max(240, size.height())
         self.render_window.SetSize(width, height)
+        # Keep orbiting responsive. At rest, composite translucent surfaces in
+        # depth order so rear levels do not dominate a near-opaque front layer.
+        self.renderer.SetUseDepthPeeling(self.mode_combo.currentData() == "isosurface"
+                                         and not self.canvas._pressed)
         self.render_window.Render()
         self.canvas.set_image(self._grab_frame())
 
-    def _grab_frame(self) -> QImage:
+    def _grab_frame(self, scale=1) -> QImage:
         from vtkmodules.util.numpy_support import vtk_to_numpy
 
         self._vtk.vtkWindowToImageFilter  # noqa: B018 - ensure module present
         frame = self._vtk.vtkWindowToImageFilter()
         frame.SetInput(self.render_window)
-        frame.SetScale(1)
+        frame.SetScale(scale)
         frame.ReadFrontBufferOff()
+        if scale == 1 and self.mode_combo.currentData() == "isosurface":
+            frame.ShouldRerenderOff()
         frame.Update()
         image = frame.GetOutput()
         dimensions = image.GetDimensions()
@@ -927,12 +1120,25 @@ class View3DPage(QWidget):
 
     # ----------------------------------------------------------- streamlines
     def _streamline_artifacts(self):
-        if not self._run_id:
+        if not self._run_id or self._field_meta.get("gem_checkpoint"):
             return []
-        return self.context.catalog.query(
+        rows = self.context.catalog.query(
             "SELECT name, path, role FROM artifacts WHERE run_id=?"
             " AND (path LIKE '%streamlines.vtp' OR name='streamlines.json')"
             " ORDER BY path LIKE '%streamlines.vtp' DESC, path", (self._run_id,))
+        if not rows:
+            return []
+        # One run can own dozens of milestone archives. Never use the first
+        # VTP of the run for an unrelated stage or a different saved clock.
+        field = self.context.catalog.get_field_set(self._pending_field_set)
+        path = str(field["path"]).split("::", 1)[0]
+        if "::" in str(field["path"]):
+            return [r for r in rows if str(r["path"]).startswith(path + "::")]
+        siblings = [r for r in rows if "::" not in str(r["path"])
+                    and Path(r["path"]).parent == Path(path).parent]
+        if len(self.context.catalog.field_sets(self._run_id)) == 1:
+            return siblings or [r for r in rows if r["role"] == "derived"]
+        return []
 
     def _materialise_artifact(self, location: str) -> Path | None:
         import hashlib
@@ -968,6 +1174,20 @@ class View3DPage(QWidget):
         from ..core.native_history import write_streamlines_vtp
         from zipfile import BadZipFile
 
+        if self._flow_source:
+            try:
+                v, axis, direction, faces = self._darcy()
+                result = spatial_layers.streamlines(v, self._reader.info.spacing, axis, direction, faces)
+                self._streamlines_polydata = self._traced_lines(result)
+                self._streamlines_roi_local = True
+                count = self._streamlines_polydata.GetNumberOfLines()
+                method = "逐面追踪" if faces is not None else "RK2"
+                self.streamlines_check.setToolTip(f"瞬时流线 · {count} · {method} · Darcy (m/s)")
+                return True
+            except (OSError, ValueError, RuntimeError, KeyError, IndexError, ArithmeticError, BadZipFile) as exc:
+                self.context.notify(f"读取流线失败：{exc}")
+                return False
+
         run = self.context.catalog.get_run(self._run_id)
         published = bool(run and json.loads(run["meta_json"] or "{}").get("publication"))
         failure = "该运行没有可读取的流线"
@@ -997,6 +1217,65 @@ class View3DPage(QWidget):
                 failure = f"读取流线失败：{exc}"
         self.context.notify(failure)
         return False
+
+    def _traced_lines(self, result):
+        from vtkmodules.util.numpy_support import numpy_to_vtk
+
+        points = self._vtk.vtkPoints()
+        points.SetData(numpy_to_vtk(result["points_xyz_m"], deep=True))
+        cells = self._vtk.vtkCellArray()
+        offsets = result["offsets"]
+        for start, stop in zip(offsets[:-1], offsets[1:]):
+            if stop - start > 1:
+                cells.InsertNextCell(int(stop-start), range(int(start), int(stop)))
+        lines = self._vtk.vtkPolyData()
+        lines.SetPoints(points)
+        lines.SetLines(cells)
+        speed = numpy_to_vtk(result["speed_m_s"], deep=True)
+        speed.SetName(STREAMLINE_SPEED)
+        lines.GetPointData().SetScalars(speed)
+        return lines
+
+    def _direction_markers(self, diagonal):
+        """One cone tangent to each traced line, in the same frame as the tube."""
+        vtk = self._vtk
+        lines = self._streamlines_polydata
+        points = vtk.vtkPoints()
+        vectors = vtk.vtkDoubleArray()
+        vectors.SetNumberOfComponents(3)
+        speeds = vtk.vtkDoubleArray()
+        speeds.SetName(STREAMLINE_SPEED)
+        ids = vtk.vtkIdList()
+        cells = lines.GetLines()
+        cells.InitTraversal()
+        while cells.GetNextCell(ids):
+            if ids.GetNumberOfIds() < 3:
+                continue
+            mid = ids.GetNumberOfIds() // 2
+            tangent = (np.asarray(lines.GetPoint(ids.GetId(mid+1))) -
+                       np.asarray(lines.GetPoint(ids.GetId(mid-1))))
+            if np.linalg.norm(tangent) == 0:
+                continue
+            points.InsertNextPoint(lines.GetPoint(ids.GetId(mid)))
+            vectors.InsertNextTuple(tangent)
+            speeds.InsertNextValue(lines.GetPointData().GetArray(STREAMLINE_SPEED).GetValue(ids.GetId(mid)))
+        seeds = vtk.vtkPolyData()
+        seeds.SetPoints(points)
+        seeds.GetPointData().SetVectors(vectors)
+        seeds.GetPointData().SetScalars(speeds)
+        cone = vtk.vtkConeSource()
+        cone.SetResolution(12)
+        scale = diagonal * self.plot_style.arrow_size.value() / 100
+        cone.SetHeight(.023 * scale)
+        cone.SetRadius(.009 * scale)
+        glyph = vtk.vtkGlyph3D()
+        glyph.SetInputData(seeds)
+        glyph.SetSourceConnection(cone.GetOutputPort())
+        glyph.SetVectorModeToUseVector()
+        glyph.SetColorModeToColorByScalar()
+        glyph.ScalingOff()
+        glyph.Update()
+        return glyph.GetOutput()
 
     def _streamline_speed(self, polydata):
         from scipy.ndimage import map_coordinates
@@ -1049,13 +1328,28 @@ class View3DPage(QWidget):
                                (bounds[5] - bounds[4]) ** 2) ** 0.5)
         tube = vtk.vtkTubeFilter()
         tube.SetInputData(self._streamlines_polydata)
-        tube.SetRadius(diagonal * 0.0025)
+        style = self.plot_style
+        tube.SetRadius(diagonal * 0.0019 * style.thickness.value() / 100)
         tube.SetNumberOfSides(8)
         mapper = vtk.vtkPolyDataMapper()
         mapper.SetInputConnection(tube.GetOutputPort())
-        speed_max = self._streamline_speed(self._streamlines_polydata)
+        if self._flow_source and style.arrows.isChecked():
+            assembly = vtk.vtkAppendPolyData()
+            assembly.AddInputConnection(tube.GetOutputPort())
+            assembly.AddInputData(self._direction_markers(diagonal))
+            mapper.SetInputConnection(assembly.GetOutputPort())
+        palette = style.palette_combo.currentData()
+        speed_max = None if palette == "solid" else self._streamline_speed(self._streamlines_polydata)
         if speed_max:
-            lookup = _lookup_table(vtk, "viridis")
+            if palette == "darcy":
+                lookup = vtk.vtkLookupTable()
+                lookup.SetNumberOfTableValues(256)
+                lookup.SetHueRange(.53, .025)
+                lookup.SetSaturationRange(.72, .95)
+                lookup.SetValueRange(.98, 1.)
+                lookup.Build()
+            else:
+                lookup = _lookup_table(vtk, palette)
             lookup.SetRange(0., speed_max)
             mapper.SetLookupTable(lookup)
             mapper.SetScalarRange(0., speed_max)
@@ -1064,13 +1358,11 @@ class View3DPage(QWidget):
             mapper.ScalarVisibilityOn()
             bar = vtk.vtkScalarBarActor()
             bar.SetLookupTable(lookup)
-            bar.SetTitle("Darcy speed (m/s)")
-            bar.SetOrientationToHorizontal()
-            bar.SetPosition(0.07, 0.04)
-            bar.SetWidth(0.46)
-            bar.SetHeight(0.10)
+            vertical = style.flow_bar.orientation.currentData() == "vertical"
+            bar.SetTitle("Darcy speed\n(m/s)" if vertical else "Darcy speed (m/s)")
+            style.flow_bar.configure(bar)
             bar.SetLabelFormat("%.2g")
-            self.streamlines_renderer.AddViewProp(bar)
+            self.legend_renderer.AddViewProp(bar)
             self._streamlines_scalar_bar = bar
             self._set_annotation_colors()
         else:
@@ -1080,7 +1372,7 @@ class View3DPage(QWidget):
         if self._streamlines_roi_local and self._reader is not None:
             info = self._reader.info
             direction = np.asarray(info.direction if info.direction is not None else np.eye(3))
-            center = np.asarray(info.origin)
+            center = np.asarray(self._image_data.GetOrigin() if self._image_data else info.origin)
             low = center - direction @ (0.5 * np.asarray(info.spacing))
             transform = vtk.vtkMatrix4x4()
             for i in range(3):
@@ -1088,15 +1380,23 @@ class View3DPage(QWidget):
                     transform.SetElement(i, j, direction[i, j])
                 transform.SetElement(i, 3, low[i])
             actor.SetUserMatrix(transform)
-        actor.GetProperty().SetColor(1.0, 0.62, 0.2)
+        actor.GetProperty().SetColor(*style.color.getRgbF()[:3])
+        actor.GetProperty().SetOpacity(style.opacity.value() / 100)
         actor.GetProperty().LightingOff()
         self.streamlines_renderer.AddActor(actor)
         self._streamlines_mapper = mapper
+
+    def _apply_plot_style(self):
+        if self._scalar_bar is not None:
+            self.plot_style.main_bar.configure(self._scalar_bar)
+        self._toggle_streamlines(self.streamlines_check.isChecked())
 
     def _toggle_streamlines(self, checked: bool) -> None:
         self._streamlines_enabled = bool(checked)
         self.streamlines_renderer.RemoveAllViewProps()
         self._streamlines_mapper = None
+        if self._streamlines_scalar_bar is not None:
+            self.legend_renderer.RemoveViewProp(self._streamlines_scalar_bar)
         self._streamlines_scalar_bar = None
         if checked and self._image_data is not None:
             self._add_streamlines_actor()
@@ -1128,14 +1428,22 @@ class View3DPage(QWidget):
             "variable": str(self.variable_combo.currentData() or ""),
             "component": self.component_combo.currentIndex(),
             "mode": self.mode_combo.currentData(),
+            "isosurface": self.iso.settings(self),
             "colormap": self.colormap_combo.currentData(),
             "scale": self.scale_combo.currentData(),
             "background": self._background,
-            "opacity": self.opacity_slider.value(),
+            "opacity": self.opacity.default,
+            "zero_transparent": self.opacity.zero_transparent.isChecked(),
+            "interpolation": self.interpolation_combo.currentData(),
+            "opacity_boxes": self.opacity.box_settings(),
+            "region_opacity": self.opacity.levels,
+            "region_selection": [k for k, c in self.opacity.checks.items() if c.isChecked()],
+            "class": self._selected_class(),
             "slices": [self.x_slider.value(), self.y_slider.value(),
                        self.z_slider.value()],
             "volume_clips": [slider.value() for slider, _ in self.clip_axes],
             "streamlines": self.streamlines_check.isChecked(),
+            "plot_style": self.plot_style.payload(),
             "camera": self._camera_payload(),
         }
         self.context.catalog.save_template("view3d", name.strip(), payload,
@@ -1173,7 +1481,13 @@ class View3DPage(QWidget):
         component = int(payload.get("component") or 0)
         if 0 <= component < self.component_combo.count():
             self.component_combo.setCurrentIndex(component)
-        self.opacity_slider.setValue(int(payload.get("opacity") or 60))
+        self.class_combo.setCurrentIndex(max(0, self.class_combo.findData(payload.get("class"))))
+        self.iso.restore(self, payload.get("isosurface", {}))
+        self.interpolation_combo.setCurrentIndex(max(
+            0, self.interpolation_combo.findData(payload.get("interpolation", "smooth"))))
+        self.opacity.restore(payload.get("opacity", 60), payload.get("region_opacity", {}),
+                             payload.get("region_selection"), payload.get("opacity_boxes", []),
+                             zero_transparent=payload.get("zero_transparent", False))
         slices = payload.get("slices") or []
         for slider, value in zip((self.x_slider, self.y_slider, self.z_slider), slices):
             slider.setValue(int(value))
@@ -1185,6 +1499,7 @@ class View3DPage(QWidget):
             self._set_background(tuple(background))
         if camera := payload.get("camera"):
             self.apply_camera_state(camera)
+        self.plot_style.restore(payload.get("plot_style"))
         self.streamlines_check.setChecked(bool(payload.get("streamlines")) and self.streamlines_check.isEnabled())
         self._camera_initialised = True
         self._render_current()
@@ -1265,8 +1580,11 @@ class View3DPage(QWidget):
     def _set_background(self, color) -> None:
         self._background = tuple(color)
         self.renderer.SetBackground(*self._background)
-        index = self.background_combo.findData(self._background)
-        self.background_combo.setCurrentIndex(index if index >= 0 else self.background_combo.count() - 1)
+        # Qt's user-data lookup compares Python tuples by identity on some
+        # bindings. A template round-trip produces a fresh RGB tuple.
+        index = next((i for i, rgb in enumerate(BACKGROUNDS.values())
+                      if rgb == self._background), self.background_combo.count() - 1)
+        self.background_combo.setCurrentIndex(index)
         self._set_annotation_colors()
 
     def _set_annotation_colors(self) -> None:
@@ -1316,6 +1634,11 @@ class View3DPage(QWidget):
 
     def _show_mode_controls(self) -> None:
         mode = self.mode_combo.currentData()
+        if mode != "isosurface":
+            if not self.iso.caption.isHidden():
+                self.probe.clear()
+            self.iso.clear_scene()
+        self.iso.setVisible(mode == "isosurface" and not getattr(self, "_classes", []))
         self.slice_controls.setVisible(mode in ("slices", "yz"))
         self.clip_controls.setVisible(mode == "volume")
 
@@ -1328,7 +1651,7 @@ class View3DPage(QWidget):
             blocked = combo.blockSignals(True)
             combo.setCurrentIndex(selection)
             combo.blockSignals(blocked)
-        self._render_current()
+        self._variable_changed()
 
     def _apply_volume_clips(self) -> None:
         mappers = tuple(mapper for mapper in (self._volume_mapper, self._streamlines_mapper)
@@ -1366,15 +1689,18 @@ class View3DPage(QWidget):
         image = self.canvas._image
         if image.isNull():
             return
-        scale_w = image.width() / max(1, widget_size.width())
-        scale_h = image.height() / max(1, widget_size.height())
-        offset_x = (widget_size.width() - image.width() / scale_w) / 2
-        offset_y = (widget_size.height() - image.height() / scale_h) / 2
-        rx = (x - offset_x) * scale_w
-        ry = (y - offset_y) * scale_h
+        if self.mode_combo.currentData() == "isosurface":
+            self.iso.probe_at(self, x, y)
+            return
+        shown = image.size().scaled(widget_size, Qt.KeepAspectRatio)
+        u = x - (widget_size.width() - shown.width()) // 2
+        v = y - (widget_size.height() - shown.height()) // 2
+        if not (0 <= u < shown.width() and 0 <= v < shown.height()):
+            self.probe.clear()
+            return
         width, height = self.render_window.GetSize()
-        rx = min(max(rx, 0), width - 1)
-        ry = min(max(height - 1 - ry, 0), height - 1)
+        rx = min(u * width / shown.width(), width - 1)
+        ry = max(height - 1 - v * height / shown.height(), 0)
 
         renderer = self.renderer
         renderer.SetDisplayPoint(rx, ry, 0.0)
@@ -1410,7 +1736,7 @@ class View3DPage(QWidget):
             ijk = np.rint(continuous).astype(int)
             if np.any(ijk < 0) or np.any(ijk >= np.array(shape)):
                 continue
-            if self._render_values[tuple(ijk)] < low:
+            if self._render_values[tuple(ijk)] < low or self._alpha[tuple(ijk)] <= 0:
                 continue
             value = float(self._array_data[tuple(ijk)])
             last = (tuple(int(v) for v in ijk), value, tuple(float(v) for v in point))
@@ -1421,11 +1747,9 @@ class View3DPage(QWidget):
             return
         (i, j, k), value, world = last
         key = str(self.variable_combo.currentData() or "")
-        unit = ""
-        for row in variable_rows(self.context.catalog, str(self.field_combo.currentData() or "")):
-            if row["key"] == key:
-                unit = row["unit"]
-                break
+        unit = self._units.get(key, "")
+        if self.component_combo.currentData():
+            key += " · " + self.component_combo.currentText()
         grid_note = (f"显示网格（降采样 ×{self._display_stride}）"
                      if self._display_stride > 1 else "原生网格")
         self.probe.setText(
@@ -1475,6 +1799,12 @@ class View3DPage(QWidget):
         if not path:
             return
         self.render_window.Render()
+        if self.mode_combo.currentData() == "isosurface":
+            if self.iso.annotate(self._grab_frame(scale=2)).save(path, "PNG"):
+                self.context.notify(f"已保存截图：{path}")
+            else:
+                self.context.notify(f"无法保存截图：{path}")
+            return
         frame = self._vtk.vtkWindowToImageFilter()
         frame.SetInput(self.render_window)
         frame.SetScale(2)
@@ -1484,6 +1814,23 @@ class View3DPage(QWidget):
         writer.SetInputConnection(frame.GetOutputPort())
         writer.Write()
         self.context.notify(f"已保存截图：{path}")
+
+
+def _extend_visible_colors(values, alpha, spacing):
+    """Keep masked scalars out of VTK's linear colour interpolation.
+
+    VTK interpolates colour and opacity separately. Supply the nearest visible
+    colour at zero-opacity points so an invalid sentinel or a hidden CT region
+    cannot tint its neighbours. The alpha mask and probe array stay untouched.
+    """
+    hidden = alpha <= 0.
+    if not hidden.any() or hidden.all():
+        return values
+    from scipy.ndimage import distance_transform_edt
+
+    nearest = distance_transform_edt(hidden, sampling=spacing, return_distances=False,
+                                     return_indices=True)
+    return values[tuple(nearest)]
 
 
 def _lookup_table(vtk, name: str):

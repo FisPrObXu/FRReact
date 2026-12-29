@@ -1,5 +1,6 @@
-"""Build Ubuntu and Windows/WSL release payloads from the same allowlist."""
+"""Build Ubuntu and Windows x64 release payloads from the same allowlist."""
 import gzip
+import re
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -10,7 +11,30 @@ import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT = ROOT / "dist/desktop-preview"
+VERSION = "1.0"
+OUT = ROOT / ("dist/FRReact-" + VERSION)
+
+
+def check_metadata(files):
+    """Keep the release, application and installers in sync before publication."""
+    markers = {
+        "frreact_desktop/core/version.py": f'APP_VERSION = "{VERSION}"',
+        "frreact_core/ctpro_version.py": f'VERSION = "{VERSION}"',
+        "CITATION.cff": f'version: "{VERSION}"',
+        "README.md": f"FRReact {VERSION}</h1>",
+        "RELEASE_NOTES.md": f"# FRReact {VERSION}",
+        "packaging/Setup.cs": f'AssemblyInformationalVersion("{VERSION}")',
+        "packaging/Entry.cs": f'AssemblyInformationalVersion("{VERSION}")',
+        "packaging/build-windows.ps1": f"FRReact-{VERSION}'",
+    }
+    for name, expected in markers.items():
+        if expected.encode() not in files[name]:
+            raise ValueError(f"FRReact version mismatch in {name}")
+    pins = files["packaging/windows-x64.lock"].decode("ascii").splitlines()
+    if (not pins or not pins[0].endswith("-embed-amd64.zip")
+            or not all(re.fullmatch(r"[0-9a-f]{64} https://(?:www\.python\.org|files\.pythonhosted\.org)/\S+", p)
+                       for p in pins) or len({p.split("/")[-1] for p in pins}) != len(pins)):
+        raise ValueError("Invalid Windows runtime manifest")
 
 
 def inputs():
@@ -51,15 +75,15 @@ def deb(files, blob):
             target.write_bytes(data)
             target.chmod(mode)
 
-        put("DEBIAN/control", b"""Package: frreact
-Version: 0.3.28+preview.20261224
+        put("DEBIAN/control", f"""Package: frreact
+Version: {VERSION}
 Section: science
 Priority: optional
 Architecture: amd64
 Maintainer: FRReact <noreply@github.com>
 Depends: python3 (>= 3.12), python3-venv, openmpi-bin, libgl1, libegl1, libxkbcommon-x11-0, libxcb-cursor0, libxcb-icccm4, libxcb-keysyms1, libxcb-shape0, libxcb-xinerama0, libxcb-render-util0, libsm6, libxrender1, libfontconfig1, libdbus-1-3
-Description: FRReact desktop preview (per-user Python dependencies on first run)
-""")
+Description: FRReact desktop (per-user Python dependencies on first run)
+""".encode())
         put("usr/bin/frreact", files["packaging/launch.py"], 0o755)
         put("usr/share/frreact/FRReact.tar.gz", blob)
         put("usr/share/frreact/FRReact.tar.sha256", sha256(blob).hexdigest().encode())
@@ -79,6 +103,7 @@ Categories=Science;Education;
 
 if __name__ == "__main__":
     files = inputs()
+    check_metadata(files)
     OUT.mkdir(parents=True, exist_ok=True)
     blob = payload(files)
     (OUT / "FRReact.tar.gz").write_bytes(blob)

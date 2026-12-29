@@ -11,6 +11,17 @@ from geochemistry.v250.rm_ht_reaction import Reactor
 
 
 class FieldTimes(unittest.TestCase):
+    def test_passage_does_not_register_a_subminimum_event(self):
+        import math
+        from geochemistry.v250.gem_coupling_clock import passage_profile
+        req=dict(plan=dict(mineral_kinetics=dict(wetted={},passage=passage_profile(.01))),
+                 schedule=[dict(end_s=10*snap.YEAR)])
+        t=268435455.9999999
+        with self.assertRaises(ValueError):
+            snap.times(req,[t+60.],t)
+        legal=math.nextafter(t+60.,math.inf)
+        self.assertEqual(snap.times(req,[legal],t),[legal])
+
     def test_catalog_commit_may_follow_head_rotation(self):
         from hashlib import sha256
         from frreact_desktop.core.gem_progress import published_generation

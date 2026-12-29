@@ -127,6 +127,15 @@ class LanguageTests(unittest.TestCase):
         for key in ("results", "compute", "databases", "experiments"):
             w.open_tab(key)
         self.app.processEvents()
+        designer = w._pages["experiments"]
+        table = designer.factor_table
+        editors = [table.cellWidget(i, 3) for i in range(table.rowCount())]
+        self.assertTrue(editors)
+        first = table.item(0, 0)
+        for _ in range(3):
+            designer._reload_factors()
+            self.app.processEvents()
+        self.assertIs(first, table.item(0, 0))
         for key in ("compute", "databases", "results", "experiments") * 3:
             manager = w._pages[key]
             w.tabs.setCurrentWidget(manager)
@@ -137,6 +146,10 @@ class LanguageTests(unittest.TestCase):
             self.assertTrue(w.isVisible())
             w.open_tab(key)
             self.assertIs(w.tabs.currentWidget(), manager)
+        self.assertEqual(editors, [table.cellWidget(i, 3) for i in range(table.rowCount())])
+        with patch.object(designer, "_edit_values") as edit:
+            editors[-1].click()
+            edit.assert_called_once_with(len(editors) - 1)
 
     def test_help_menu_round_trip_and_restart(self):
         self.settings.setValue(language.SETTING,"zh_CN")
@@ -242,6 +255,53 @@ class LanguageTests(unittest.TestCase):
                     self.assertEqual(table.horizontalHeaderItem(col).text(), title)
                     self.assertEqual(table.item(0,col).text(), "2026-12-24 08:15:09")
                     self.assertGreaterEqual(table.columnWidth(col), table.fontMetrics().horizontalAdvance(table.item(0,col).text()))
+
+    def test_results_button_refresh_reuses_cells_and_tracks_selected_ids(self):
+        import time
+        from types import SimpleNamespace
+        from frreact_desktop.core.object_model import Run
+
+        project, _ = self.context.project_service.create_synthetic_project("refresh")
+        for i in range(12):
+            self.cat.upsert_run(Run(id=f"job{i}", name=f"job{i}", project_id=project.id,
+                                    kind="synthetic", status="COMPLETED", accepted_s=86400 * (i + 1),
+                                    created="2026-12-24T08:15:09"))
+        window = self.window()
+        window.open_tab("results")
+        page = window._pages["results"]
+        page.scope.setCurrentIndex(page.scope.findData("all"))
+        table = page.table
+        table.sortItems(6, Qt.DescendingOrder)
+        table.selectRow(0)
+        self.assertEqual(page.selected_run_ids(), ["job11"])
+        cells = [table.item(i, 0) for i in range(table.rowCount())]
+        updates = []
+        page.results_changed.connect(lambda rows, _: updates.append(len(rows)))
+
+        def read_catalog(project_id):
+            self.cat.execute("UPDATE runs SET accepted_s=1, created=NULL WHERE id='job11'")
+            return SimpleNamespace(errors=[])
+
+        with patch("frreact_desktop.core.discovery.DiscoveryService.refresh_registered_projects",
+                   side_effect=read_catalog) as read:
+            page.refresh_button.click()
+            page.refresh_button.click()
+            deadline = time.monotonic() + 5
+            while window._refreshing_results and time.monotonic() < deadline:
+                self.app.processEvents()
+                time.sleep(.005)
+            read.assert_called_once()
+        self.assertEqual(updates, [12])
+        self.assertEqual({id(x) for x in cells}, {id(table.item(i, 0)) for i in range(12)})
+        self.assertEqual(page.selected_run_ids(), ["job11"])
+        self.assertEqual(table.item(11, 6).data(Qt.UserRole), 1.)
+        self.assertEqual(table.item(11, page.created_column).text(), "—")
+        self.assertIsNone(table.item(11, page.created_column).data(Qt.UserRole))
+        for search, expected in (("job1", 3), ("missing", 0), ("", 12)) * 3:
+            page.search.setText(search)
+            self.app.processEvents()
+            self.assertEqual(table.rowCount(), expected)
+        self.assertEqual(page.selected_run_ids(), [])
 
     def test_hydrothermal_run_detail(self):
         report=("运行：Example-CT · PhreeqcRM HT · 300 yr · 持续供水情景 · Ti(IV)\n"

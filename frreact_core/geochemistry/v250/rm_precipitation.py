@@ -10,6 +10,9 @@ from .gem_system import require
 from .gem_design import require_ct_permissions
 
 VERSION = 'rm-wet-precipitation/1'
+SITE_RULE = 'rm-site-balance/1'
+ILLITE = 'Illite-Al'
+ILLITE_RULE = 'rm-illite-equilibrium/1'
 # These minerals do not have a selected growth law. Treat precipitation
 # as a local equilibrium scenario, never as a reversed dissolution rate.
 LOCAL = frozenset((
@@ -23,9 +26,11 @@ def policy(model, spec):
     """Freeze exactly one positive-extent treatment for every named phase."""
     permissions = require_ct_permissions(model)
     growth = spec['growth']
-    require(len(model['phases']) == len(permissions) == 23
-            and set(growth).isdisjoint(LOCAL | {'Rutile'})
-            and set(permissions) == LOCAL | set(growth) | {'Rutile'}
+    extra = {ILLITE} if ILLITE in permissions else set()
+    require(len(model['phases']) == len(permissions) == 23 + len(extra)
+            and set(growth).isdisjoint(LOCAL | {'Rutile', ILLITE})
+            and set(permissions) == LOCAL | set(growth) | {'Rutile'} | extra
+            and (not extra or permissions[ILLITE]=='equilibrium')
             and 'Anhydrite' in growth, 'Incomplete HT precipitation coverage')
     modes = {}
     for k, permission in permissions.items():
@@ -33,7 +38,7 @@ def policy(model, spec):
             modes[k] = 'disabled'
         elif k in LOCAL:
             modes[k] = 'wet-equilibrium'
-        elif k in ('Anhydrite', 'Rutile'):
+        elif k in ('Anhydrite', 'Rutile', ILLITE):
             modes[k] = 'fast-equilibrium'
         else:
             modes[k] = growth[k]
@@ -70,3 +75,29 @@ def capacities(job, selected, upper):
     cap = space / job['vm'][eligible]
     require(np.isfinite(cap).all() and (cap >= 0.).all(), 'Invalid HT precipitation volume')
     upper[eligible] = cap
+
+
+def site_limits(job,release,kinetic,equilibrium):
+    """Maximum *trial* deposit for each phase, per owner and site.
+
+    A positive net extent cannot finance itself by dissolving that phase.
+    Prefix and suffix sums exclude it even when one credit dominates the
+    others by many orders of magnitude. No credit moves between owners.
+    The actual signed solution must subsequently fit every shared row.
+    """
+    stock=job['stock']
+    require((release>=0.).all() and (release<=stock).all() and
+            np.isfinite(release).all(),'Invalid finite dissolution budget')
+    eligible=job['grow'] & job['mask'][0]
+    if job['wall']<=0 or not eligible.any():
+        return np.zeros_like(kinetic)
+    fraction=np.divide(release,stock,out=np.zeros_like(release),where=stock>0.)
+    credit=job['release']*fraction
+    space=np.broadcast_to(job['available'][:,None],credit.shape).copy()
+    space[:,1:]+=np.cumsum(credit[:,:-1],axis=1)
+    space[:,:-1]+=np.cumsum(credit[:,:0:-1],axis=1)[:,::-1]
+    cap=np.min(np.where(job['mask'],space,np.inf),axis=0)
+    upper=np.divide(cap,job['vm'],out=np.zeros_like(kinetic),where=eligible)
+    upper=np.where(equilibrium,upper,np.minimum(kinetic,upper))
+    require((upper>=0.).all() and np.isfinite(upper).all(),'Invalid site growth budget')
+    return upper

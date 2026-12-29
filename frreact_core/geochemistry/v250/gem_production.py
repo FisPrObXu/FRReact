@@ -27,6 +27,7 @@ from .gem_system import require,fingerprint,register,verified,digest,check_node
 from .runtime_checkpoint import Checkpoint,RollingStore
 from .petsc_coupling import LinearDivergence
 from . import gem_numerics as controls
+from . import step_clock
 
 
 MEMORY_REUSE_DEFAULT_MAX_ROWS=256
@@ -237,7 +238,7 @@ class Grid(CTParent):
     def check_head(self):
         require(self.head()==self.expected,'Parent changed during reaction')
 
-    def contact(self,old,aq,interval):
+    def contact(self,old,aq,interval,*,plan=None):
         self.reaction_delta = None
         self.parent = interval['parent']
         self.end = interval['end_s']
@@ -261,7 +262,7 @@ class Grid(CTParent):
         require(set(self.groups)<=set(self.p['systems']),'Missing native partition')
         if self.model.get('chemistry_engine')=='PhreeqcRM':
             from .rm_ht_ct import PointContact
-            return PointContact(self,interval)
+            return PointContact(self,interval,plan=plan)
         if gem_design.aqueous_initialization(self.p):
             if not self.end:
                 from .gem_initial import AqueousInitial
@@ -308,7 +309,7 @@ class Grid(CTParent):
                                             prior.placement.volume(old['throat_mol'])).sum())
         return layout,before,changed
 
-    def advance(self,world,cp,stage,end,directory,prior=None,window=None):
+    def advance(self,world,cp,stage,end,directory,prior=None,window=None,time_plan=None):
         advance_start=perf_counter()
         resources_before=world.dispatch('resources')
         phases={}
@@ -365,7 +366,10 @@ class Grid(CTParent):
                 graph,_,_,_ = source.hydraulics(material,layout,old['throat_mol'])
                 elapsed('hydraulics')
                 active_phase='transport'
-                self.p['interval_s'] = end-start
+                if time_plan is not None:
+                    require(time_plan.start_s==start and time_plan.end_s==end
+                            and time_plan.boundary_s<=stage['end_s'],'Wrong planned CT interval')
+                self.p['interval_s'] = time_plan.duration_s if time_plan else end-start
                 fixed=self.p.get('coupling_clock')
                 if window is not None:
                     require(source is self and not fixed and self.model.get('chemistry_engine')=='PhreeqcRM'
@@ -389,6 +393,8 @@ class Grid(CTParent):
             active_phase='contact_setup'
             interval = dict(start_s=start,end_s=end,duration_s=end-start,parent=parent,bath=bath,
                             solution=self.p['waters'][bath]['system'],transport=flux)
+            if time_plan is not None:
+                interval['time_plan']=time_plan.receipt()
             if self.model.get('chemistry_engine')=='PhreeqcRM':
                 interval['parent_support']=(cp.manifest['metadata'].get('storage_support','signed/1')
                                             if cp else FILM_CLOSURE)
@@ -400,6 +406,9 @@ class Grid(CTParent):
             if self.transition:
                 interval['point_change']=self.transition[2]
             if window is None:
+                if end and 'residence' in self.model and self.model.get('chemistry_engine')=='PhreeqcRM':
+                    from .rm_precipitation import SITE_RULE
+                    interval['site_rule']=SITE_RULE
                 np.savez_compressed(directory/'contact.npz',aq=aq,solid_mol=old['solid_mol'])
                 put(directory/'interval.json',interval)
                 contact = self.contact(old,aq,interval)
@@ -424,7 +433,10 @@ class Grid(CTParent):
                     phases['renewal']-=seconds
             active_phase='post_native'
             self.endpoint_faces=None
-            self.retain_faces=end==0 or end==stage['end_s']
+            # A manual field export can target either rolling generation. Keep
+            # the already computed final faces with that exact physical state.
+            self.retain_faces=(end==0 or end==stage['end_s']
+                               or self.model.get('scope')=='CT_PRODUCTION')
             elapsed('post_native')
             lifecycle=dict(phases=dict(phases),resources_before=resources_before,
                            advance_to_close_s=perf_counter()-advance_start)
@@ -1327,6 +1339,10 @@ def verify_interval_clock(plan,interval):
     from .gem_amr import VERSION as AMR
     fixed=plan.get('coupling_clock')
     passage=plan.get('mineral_kinetics',{}).get('passage')
+    if 'time_plan' in interval:
+        from transport_runtime.contract import LIMITS
+        from .gem_coupling_clock import limits
+        step_clock.verify(interval,limits(LIMITS,passage))
     if passage or plan.get('mineral_kinetics',{}).get('integrator')==AMR:
         from .gem_coupling_clock import check_interval
         require(fixed is None,'Cannot combine advective control with a fixed interval')
@@ -1527,7 +1543,7 @@ def check_step_space(root):
 
 def run(world,root,request,publish,*,stop_clock=None,observation=None,probe_s=None,renewal=False,
         step_end_reaction=False):
-    from transport_runtime.adaptive import aligned_stage_end,prune
+    from transport_runtime.adaptive import prune
     from transport_runtime.contract import LIMITS
     from . import gem_coupling_clock as coupling
     store = RollingStore(root/'checkpoints')
@@ -1556,6 +1572,15 @@ def run(world,root,request,publish,*,stop_clock=None,observation=None,probe_s=No
         require(result==[bounded]*world.size,'Inconsistent GEMS CT stopping rules')
     schedule = request['schedule']
     fixed=controls.coupling_clock(plan,request.get('kind'),schedule)
+    residence=request.get('schema')==RM_HT and 'residence' in plan['model']
+    if residence:
+        from .rm_contact import ContactInvariant
+        from .rm_throughflow import Residence, RefinementFailure, HALF_YEAR, growth_ceiling
+        require(LIMITS['maximum_s']==HALF_YEAR,'Wrong residence time ceiling')
+        require(not step_end_reaction and not renewal,'Cannot override frozen residence policy')
+        # Reuse only the external growth clock. Preserve the first resolved
+        # exchange at a feed/point change, and the original aqueous A0.
+        step_end_reaction=True
     if step_end_reaction:
         require(request.get('schema')==RM_HT and request.get('kind')=='history'
                 and finite_rate and not fixed and not passage and not renewal and probe_s is None,
@@ -1567,7 +1592,7 @@ def run(world,root,request,publish,*,stop_clock=None,observation=None,probe_s=No
     def select(point):
         if point not in grids:
             g=Grid(gem_conditions.at_point(plan,point),point)
-            if renewal and request.get('schema')==RM_HT and finite_rate and not passage:
+            if (renewal or residence) and request.get('schema')==RM_HT and finite_rate and not passage:
                 g.renewal_enabled=True
             g.head=lambda: load(store.head) if store.head.exists() else []
             grids[point]=g
@@ -1639,6 +1664,8 @@ def run(world,root,request,publish,*,stop_clock=None,observation=None,probe_s=No
         target.expected=grid.expected
         adaptive_history=not fixed and request['kind']=='history' and cp is not None and clock!=stage['start_s']
         rejected=hold=None
+        resolution_retry=None
+        proposal=None
         window=None
         legacy_window=0
         if fixed:
@@ -1647,17 +1674,26 @@ def run(world,root,request,publish,*,stop_clock=None,observation=None,probe_s=No
         else:
             dt = LIMITS['initial_s']
             if cp and clock!=stage['start_s']:
-                previous=load(cp.directory/'interval.json')['duration_s']
+                committed=load(cp.directory/'interval.json')
+                previous=committed['duration_s']
                 if adaptive_history and not finite_rate:
                     hold,legacy_window=growth_state(cp,previous,maximum=LIMITS['maximum_s'])
                 dt=min(LIMITS['maximum_s'],previous if hold else 2*previous)
                 if finite_rate:
                     parent_report=load(cp.directory/'feedback.json')
                     prior=parent_report['reaction_clock']
+                    if not LIMITS['minimum_s']<=prior['next_s']<=LIMITS['maximum_s']:
+                        require(committed['end_s']==clock,'Changed CT restart clock')
+                        prior=dict(prior,next_s=step_clock.restored_request(
+                            prior['next_s'],committed['start_s'],clock,previous,LIMITS))
                     dt=coupling.next_dt(prior,previous,LIMITS)
                     if step_end_reaction:
                         from .rm_cycle import step_end_proposal
                         dt=step_end_proposal(root,cp,stage,prior,LIMITS)
+                        if residence:
+                            # The first restart may still carry a pre-predictor proposal.
+                            control=parent_report.get('renewal',{}).get('control')
+                            dt=min(dt,growth_ceiling(control,LIMITS['minimum_s']))
                     elif 'renewal' in parent_report:
                         dt=parent_report['renewal']['window']['interval']
                     elif 'resume_renewal' in prior:
@@ -1682,14 +1718,19 @@ def run(world,root,request,publish,*,stop_clock=None,observation=None,probe_s=No
                 pore=load(cp.directory/'feedback.json')['pore_after_m3']
                 flow=stage.get('inlet_flow_m3_s',target.initial['boundary']['inlet_flow_m3_s'])
                 dt=min(dt,passage_time(pore,flow,LIMITS))
-            end = aligned_stage_end(clock,step_end,dt,LIMITS) if cp else 0
+            proposal = step_clock.plan(clock,step_end,dt,LIMITS,strict_min=bool(passage)) if cp else None
+            end = proposal.end_s if proposal else 0
             if step_end_reaction:
                 target.step_end_requested=dt
         while True:
             check_step_space(root)
+            if residence:
+                window=(Residence(proposal.duration_s,1) if cp and target is grid
+                        and clock>stage['start_s'] else None)
+                target.resolution_retry=resolution_retry
             # A fresh solve at the same stage ceiling can fail again in a few
             # contacts. Recovery starts without hints. Never defer a stage end.
-            ceiling=(adaptive_history and end-clock==LIMITS['maximum_s']
+            ceiling=(adaptive_history and proposal.at_cap
                      and end<stage['end_s'] and previous<end-clock)
             target._failed_domains=failed_domains.get(stage['start_s'],()) if ceiling else ()
             initial_bath = gem_design.initial_bath_key(grid.model, grid.p['waters'])
@@ -1701,6 +1742,8 @@ def run(world,root,request,publish,*,stop_clock=None,observation=None,probe_s=No
                     if finite_rate:
                         target.kinetic_retry=rejected is not None
                     options={} if window is None else dict(window=window)
+                    if residence and proposal is not None:
+                        options['time_plan']=proposal
                     interval = target.advance(world,cp,stage,end,d,prior=grid,**options)
                     verify_interval_clock(plan,interval)
                 except (ValueError,RuntimeError) as exc:
@@ -1731,7 +1774,11 @@ def run(world,root,request,publish,*,stop_clock=None,observation=None,probe_s=No
                                     advance_s=timing.get('total_s'),
                                     phases=timing.get('phases'),
                                     resource_totals=delta.get('totals'))
-                    if window is not None:
+                    resolution_retry=None
+                    if residence and isinstance(exc,RefinementFailure):
+                        resolution_retry=exc.decision
+                        failure['refinement_failure']=detail['refinement_failure']=resolution_retry
+                    if window is not None and not residence:
                         diagnostic=getattr(exc,'renewal_failure',None)
                         shorter=window.retry(diagnostic['correction'] if diagnostic else None)
                         if diagnostic:
@@ -1740,26 +1787,28 @@ def run(world,root,request,publish,*,stop_clock=None,observation=None,probe_s=No
                             failure['renewal_failure']=detail['renewal_failure']=decision
                     put(failed/'failure.json',failure)
                     publish(cp,'REJECTED',trial_s=end,error=failure['error'],**detail)
-                    if (fixed or end-clock<=LIMITS['minimum_s'] or
+                    if (fixed or end-clock<=LIMITS['minimum_s'] or (residence and isinstance(exc,ContactInvariant)) or
                             (finite_rate and coupling.permanent_failure(exc))):
                         raise
                     # A rejected growth trial counts only if the corresponding half
                     # step subsequently commits; the cause does not change that fact.
                     rejected=end-clock
-                    dt = max(LIMITS['minimum_s'],(end-clock)/2)
-                    if window is not None:
+                    factor=resolution_retry['factor'] if resolution_retry else .5
+                    dt = max(LIMITS['minimum_s'],(end-clock)*factor)
+                    if window is not None and not residence:
                         resolved=window.interval
                         window=shorter
                         dt=window.seconds if window else resolved
                     # Alignment can restore the rejected endpoint when splitting
                     # would strand less than one minimum step before a switch.
-                    retry = aligned_stage_end(clock,step_end,dt,LIMITS)
-                    if retry >= end:
+                    retry = step_clock.plan(clock,step_end,dt,LIMITS,strict_min=bool(passage))
+                    if retry.end_s >= end:
                         raise
-                    end = retry
+                    proposal=retry
+                    end = retry.end_s
                     continue
                 # Storage failure cannot be repaired by reducing the physical step.
-                if end==0 or end==stage['end_s']:
+                if end==0 or end==stage['end_s'] or target.endpoint_faces is not None:
                     from .gem_faces import save
                     save(d/'state',target.endpoint_faces,target.model['shape_zyx'])
                     target.endpoint_faces=None

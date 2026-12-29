@@ -22,6 +22,26 @@ def resolved_volume(residual, reference):
     return np.where(np.abs(residual) <= 96*np.finfo(float).eps*scale, 0., residual)
 
 
+def _subnormal_remainder(stock, target):
+    """Proportional dissolution in units of the smallest binary64 amount.
+
+    Below the normal range even a one-unit rounding discrepancy can exceed
+    the (underflowed) relative tolerance. Allocate remaining integer units
+    by largest remainder without introducing a new site or changing mass.
+    """
+    unit=np.finfo(float).smallest_subnormal
+    counts=[int(v/unit) for v in stock]
+    total=sum(counts)
+    wanted=int(target/unit)
+    if not 0<=wanted<=total or not total or min(counts)<0:
+        raise ValueError('Invalid depleted inventory')
+    shares,remainders=zip(*(divmod(n*wanted,total) for n in counts))
+    units=list(shares)
+    for j in sorted(range(len(units)),key=remainders.__getitem__,reverse=True)[:wanted-sum(units)]:
+        units[j]+=1
+    return np.asarray(units,dtype=float)*unit
+
+
 def fraction(value):
     if type(value) not in (int, float) or not np.isfinite(value) or not 0 <= value <= 1:
         raise ValueError('体积分数须为 0 至 1 的有限数')
@@ -333,6 +353,14 @@ class MaterialState:
         # unit dissolved fraction loses precision in a depleted phase's stock.
         fraction_left = np.divide(np.minimum(native_stock,old),old,out=np.ones_like(old),where=old>0)
         candidate = self.fixed_stock+(self.stock-self.fixed_stock)*fraction_left[:,None,:]
+        subnormal=(old<np.finfo(float).tiny)&(native_stock<old)&(native_stock>0.)
+        for c,j in zip(*np.nonzero(subnormal)):
+            fixed=self.fixed_stock[c,:,j]
+            # Preserve the exact allocation of all previously valid restarts.
+            error=(candidate[c,:,j]-fixed).sum()-native_stock[c,j]
+            if abs(error)<=96*np.finfo(float).eps*old[c,j]:
+                continue
+            candidate[c,:,j]=fixed+_subnormal_remainder(self.stock[c,:,j]-fixed,native_stock[c,j])
         # Both real free solid capacity and the selected feedback pore must stay physical.
         remaining = self.pore(candidate,selected=False)
         geometry = self.pore(candidate)
@@ -381,6 +409,8 @@ class MaterialState:
         phases=np.zeros(len(self.phases),dtype=int) if timing is not None else None
         for c in difficult:
             base = self.fixed_stock[c]+(self.stock[c]-self.fixed_stock[c])*fraction_left[c]
+            # Dissolving phases receive no subsequent precipitation.
+            base[:,subnormal[c]]=candidate[c][:,subnormal[c]]
             change = (base-self.initial_stock[c])*self.vm
             free = self.initial_pore[c]-change.sum(axis=1)
             geo = self.initial_pore[c]-(change*self.volume_phases).sum(axis=1)

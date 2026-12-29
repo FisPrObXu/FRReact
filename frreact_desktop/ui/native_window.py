@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from PySide6.QtCore import QThread, QTimer, Signal
+from PySide6.QtCore import QThread, QTimer, Slot
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
                                QFormLayout, QHBoxLayout, QLabel, QLineEdit,
                                QMessageBox, QPlainTextEdit, QPushButton, QSpinBox,
@@ -91,17 +91,17 @@ class NativeQueueDialog(QDialog):
 
 
 class _WindowWorker(QThread):
-    finished_ok = Signal(dict)
-
-    def __init__(self, runner: NativeWindowRunner, spec: NativeWindowSpec):
-        super().__init__()
+    def __init__(self, runner: NativeWindowRunner, spec: NativeWindowSpec, parent):
+        super().__init__(parent)
         self.runner = runner
         self.spec = spec
         self.result: dict = {}
 
     def run(self) -> None:  # noqa: D401 - Qt thread entry
-        self.result = self.runner.submit(self.spec, publish=True)
-        self.finished_ok.emit(self.result)
+        try:
+            self.result = self.runner.submit(self.spec, publish=True)
+        except Exception as exc:
+            self.result = {"ok": False, "message": f"{type(exc).__name__}: {exc}"}
 
 
 class NativeWindowDialog(QDialog):
@@ -265,20 +265,17 @@ class NativeWindowDialog(QDialog):
 
     # ------------------------------------------------------------------ actions
     def _submit(self) -> None:
+        if self.worker is not None:
+            return
         spec = self._spec()
         problems = self.runner.validate(spec)
         if problems:
             QMessageBox.warning(self, "无法提交", "\n".join(problems))
             return
-        self.submit_button.setEnabled(False)
-        self.pause_button.setEnabled(True)
-        self.resume_button.setEnabled(True)
         self.status.setText("状态：已提交，等待原生接受步…")
         self._log(f"提交 {spec.project_id} · {spec.package} · 窗口 {spec.duration_s} s")
-        self.worker = _WindowWorker(self.runner, spec)
-        self.worker.finished_ok.connect(self._finished)
-        self.worker.start()
-        self.timer.start()
+        self.workspace = None
+        self._start_worker(spec)
 
     def _enqueue(self) -> None:
         spec = self._spec()
@@ -295,20 +292,37 @@ class NativeWindowDialog(QDialog):
         self.status.setText("状态：发送暂停信号…" if result.get("ok") else "状态：没有可暂停的窗口")
 
     def _resume(self) -> None:
-        if not self.workspace:
+        if self.worker is not None or not self.workspace:
             return
         spec = self._spec()
         spec.workspace = self.workspace
+        self._log("恢复：从原生检查点继续同一计划")
+        self._start_worker(spec)
+
+    def _start_worker(self, spec: NativeWindowSpec) -> None:
         self.submit_button.setEnabled(False)
         self.pause_button.setEnabled(True)
-        self._log("恢复：从原生检查点继续同一计划")
-        self.worker = _WindowWorker(self.runner, spec)
-        self.worker.finished_ok.connect(self._finished)
+        self.resume_button.setEnabled(False)
+        self.project.setEnabled(False)
+        self.worker = _WindowWorker(self.runner, spec, self)
+        self.worker.finished.connect(self._finished)
         self.worker.start()
         self.timer.start()
 
-    def _finished(self, result: dict) -> None:
+    def reject(self) -> None:
+        if self.worker is not None:
+            from .language import tr
+            self._log(tr("请先暂停原生窗口或等待运行结束。"))
+            return
+        super().reject()
+
+    @Slot()
+    def _finished(self) -> None:
+        result = self.worker.result
+        self.worker.deleteLater()
+        self.worker = None
         self.timer.stop()
+        self.project.setEnabled(True)
         self.submit_button.setEnabled(True)
         self.pause_button.setEnabled(False)
         progress = result.get("progress") or {}
@@ -327,6 +341,7 @@ class NativeWindowDialog(QDialog):
                                 + f"（{published.get('field_set_id')}）")
         self._log(json.dumps(result, ensure_ascii=False)[:2000])
         self.workspace = Path(self.workspace or "") if self.workspace else None
+        self.resume_button.setEnabled(bool(self.workspace))
         self.context.changed()
 
     def _poll(self) -> None:

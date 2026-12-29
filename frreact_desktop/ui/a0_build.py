@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import QThread, Slot
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QFileDialog, QFormLayout, QGroupBox,
     QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton,
@@ -24,18 +24,16 @@ from ..core.a0_builder import (
 
 
 class _BuildWorker(QThread):
-    finishedBuild = Signal(dict)
-
     def __init__(self, spec: A0BuildSpec, parent=None):
         super().__init__(parent)
         self.spec = spec
+        self.result = {}
 
     def run(self) -> None:  # noqa: D401
         try:
-            result = build(self.spec)
+            self.result = build(self.spec)
         except Exception as exc:  # noqa: BLE001
-            result = {"ok": False, "message": str(exc)}
-        self.finishedBuild.emit(result)
+            self.result = {"ok": False, "message": str(exc)}
 
 
 class A0BuildDialog(QDialog):
@@ -143,10 +141,12 @@ class A0BuildDialog(QDialog):
         audit = probe(self._spec())
         self.log.setPlainText("\n".join(audit.get("problems") or ["预检通过。"]))
         self.status.setText(f"预检：{'通过' if audit['ok'] else '未通过'} · 目的：{audit['destination']}")
-        self.build_button.setEnabled(bool(audit["ok"]))
+        self.build_button.setEnabled(self._worker is None and bool(audit["ok"]))
         return audit
 
     def _build(self) -> None:
+        if self._worker is not None:
+            return
         spec = self._spec()
         audit = self._probe()
         if not audit["ok"]:
@@ -158,10 +158,21 @@ class A0BuildDialog(QDialog):
         self.status.setText("构建中…")
         self.log.setPlainText("已启动构建，日志会追加到 build.log。")
         self._worker = _BuildWorker(spec, self)
-        self._worker.finishedBuild.connect(self._done)
+        self._worker.finished.connect(self._done)
         self._worker.start()
 
-    def _done(self, result: dict) -> None:
+    def reject(self) -> None:
+        if self._worker is not None:
+            from .language import tr
+            self.status.setText(tr("请等待构建完成后再关闭。"))
+            return
+        super().reject()
+
+    @Slot()
+    def _done(self) -> None:
+        result = self._worker.result
+        self._worker.deleteLater()
+        self._worker = None
         self.build_button.setEnabled(True)
         progress = result.get("progress") or {}
         self._destination = str(progress.get("destination") or "")

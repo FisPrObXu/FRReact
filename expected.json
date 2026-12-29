@@ -139,8 +139,8 @@
   "sources": {
     "examples/quickstart/checks/check_face_conductance.py": "508043edd1aa5617ac4a4a57c5276b321234a17278ef94fa4d9ef8e66839a300",
     "examples/quickstart/checks/check_two_water_step.py": "f82617b16abfb4ada365ef92d953520764be9a8911bb3044087ca9579b1f5821",
-    "frreact_core/geochemistry/v250/class_hydraulics.py": "3c021d9e538ecfe339d7c63ab081c568f0a08706f25cc6f1edda5735cd08db49",
-    "frreact_core/geochemistry/v250/class_material.py": "3bd32b04729efe2f8029276c1ee6d3d4217406e06509c9e709b829760bf5f230",
+    "frreact_core/geochemistry/v250/class_hydraulics.py": "35de7255ade8e3fb757ee9d6817830da54ea181e532dd36c21d7a97c94d68fca",
+    "frreact_core/geochemistry/v250/class_material.py": "1cbfb9c0ed63e50d56c6034997fe0cfb5eb3c541f825fab300de7d2b9ff909ff",
     "frreact_core/geochemistry/v250/class_precipitation.py": "d946ea3d4227a5e851adeb7944adac6fe344222d771f528a660695e5e2035b87",
     "frreact_core/geochemistry/v250/directed_faces.py": "a87c64a49ce597996963faeaa440df9793c435b86526915ded6249c3ff02c0ac",
     "frreact_core/geochemistry/v250/history.py": "6e09093ed38915314a4f7510bb693aa9997c0e5f3b320def17cfaa977876dd69",

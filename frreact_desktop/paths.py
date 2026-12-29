@@ -25,6 +25,12 @@ FRREACT_HOME = Path(__file__).resolve().parents[1]
 
 RUNTIME_HOME = Path(os.environ.get("FRREACT_RUNTIME_ROOT") or FRREACT_HOME).resolve()
 
+
+def entry_point(root: Path = FRREACT_HOME) -> Path:
+    """Use an explicit executable name so Qt never opens the Linux script on Windows."""
+    return root / "bin" / ("frreact.exe" if os.name == "nt" else "frreact")
+
+
 DESKTOP_HOME = Path(
     os.environ.get("FRREACT_DESKTOP_HOME") or FRREACT_HOME
 ).resolve()

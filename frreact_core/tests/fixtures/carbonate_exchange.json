@@ -1,0 +1,53 @@
+{
+  "schema": "frreact.carbonate-exchange/1",
+  "transport_backend": "PETSc",
+  "boundary": "replace_all_aqueous_keep_solids",
+  "temperature_C": 37,
+  "pressure_Pa": 100000,
+  "initial_calcite_mol": [
+    0,
+    0
+  ],
+  "stages": [
+    {
+      "fluid": "carbonate",
+      "duration_s": 1,
+      "feed_mol": [
+        {
+          "H2O": 55.5,
+          "CaCO3": 0.003,
+          "MgCl2": 0.000001,
+          "HCl": 0,
+          "O2": 0.0002
+        },
+        {
+          "H2O": 55.5,
+          "CaCO3": 0.0015,
+          "MgCl2": 0.000001,
+          "HCl": 0,
+          "O2": 0.0002
+        }
+      ]
+    },
+    {
+      "fluid": "acid",
+      "duration_s": 1,
+      "feed_mol": [
+        {
+          "H2O": 55.5,
+          "CaCO3": 0.00001,
+          "MgCl2": 0.000001,
+          "HCl": 0.008,
+          "O2": 0.0002
+        },
+        {
+          "H2O": 55.5,
+          "CaCO3": 0.00001,
+          "MgCl2": 0.000001,
+          "HCl": 0.008,
+          "O2": 0.0002
+        }
+      ]
+    }
+  ]
+}

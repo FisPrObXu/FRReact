@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 
 from legacy_workbench import flow_workbench as legacy
-from ctpro_version import SOLVER_RELATIVE, VERSION as STABLE_VERSION
+from ctpro_version import SOLVER_RELATIVE, SOLVER_VERSION as STABLE_VERSION
 from project_results.store import _path_lock,sha256_file
 from project_results.workflow import WorkflowRegistry, local_file
 

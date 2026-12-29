@@ -1,11 +1,12 @@
 """Task manager dock: background work, progress, logs, cancellation."""
 from __future__ import annotations
 
+from itertools import count
 import time
 import traceback
 from typing import Any, Callable
 
-from PySide6.QtCore import QObject, QThread, Qt, Signal
+from PySide6.QtCore import QThread, Qt, Signal, Slot
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QHBoxLayout, QHeaderView, QLabel, QPlainTextEdit, QProgressBar, QPushButton,
@@ -14,17 +15,18 @@ from PySide6.QtWidgets import (
 
 
 class Worker(QThread):
-    progressed = Signal(int, str)
-    finished_ok = Signal(object)
-    failed = Signal(str)
-    logged = Signal(str)
+    progressed = Signal(str, int, str)
 
-    def __init__(self, name: str, work: Callable[[Callable[[int, str], None], Callable[[], bool]], Any]):
-        super().__init__()
+    def __init__(self, task_id, name, work, parent):
+        super().__init__(parent)
+        self.task_id = task_id
         self.name = name
+        self.setObjectName(task_id)
         self._work = work
         self._cancel = False
         self.started_at = time.time()
+        self.result = None
+        self.error = ""
 
     def cancel(self) -> None:
         self._cancel = True
@@ -36,14 +38,11 @@ class Worker(QThread):
     def run(self) -> None:  # noqa: D401 - QThread entry point
         try:
             def progress(percent: int, message: str = "") -> None:
-                self.progressed.emit(int(percent), message)
-                if message:
-                    self.logged.emit(message)
+                self.progressed.emit(self.task_id, int(percent), message)
 
-            result = self._work(progress, lambda: self._cancel)
-            self.finished_ok.emit(result)
+            self.result = self._work(progress, lambda: self._cancel)
         except Exception as exc:  # noqa: BLE001 - surfaced in the task dock
-            self.failed.emit(f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}")
+            self.error = f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
 
 
 class TaskManager(QWidget):
@@ -53,6 +52,9 @@ class TaskManager(QWidget):
         super().__init__(parent)
         self.context = context
         self._workers: dict[str, Worker] = {}
+        self._callbacks = {}
+        self._serial = count()
+        self._stopping = False
         self._rows: dict[str, int] = {}
 
         layout = QVBoxLayout(self)
@@ -95,9 +97,12 @@ class TaskManager(QWidget):
     # ------------------------------------------------------------------ API
     def run(self, name: str, work: Callable, *, on_result: Callable | None = None,
             on_error: Callable | None = None, detail: str = "") -> str:
-        worker = Worker(name, work)
-        task_id = f"task-{int(time.time() * 1000)}-{len(self._workers)}"
+        if self._stopping:
+            return ""
+        task_id = f"task-{next(self._serial)}"
+        worker = Worker(task_id, name, work, self)
         self._workers[task_id] = worker
+        self._callbacks[task_id] = on_result, on_error
         row = self.table.rowCount()
         self.table.insertRow(row)
         self._rows[task_id] = row
@@ -111,16 +116,8 @@ class TaskManager(QWidget):
         self.table.setItem(row, 3, QTableWidgetItem("0.0 s"))
         if detail:
             self.append_log(f"[{name}] {detail}")
-        worker.progressed.connect(lambda pct, message, tid=task_id: self._on_progress(tid, pct, message))
-        worker.logged.connect(self.append_log)
-        worker.finished_ok.connect(lambda result, tid=task_id, cb=on_result: self._on_done(tid, result, cb))
-        worker.failed.connect(lambda message, tid=task_id: self._on_failed(tid, message))
-        if on_error is not None:
-            worker.failed.connect(on_error)
-        # Forget the Python wrapper when the C++ QThread is gone; otherwise the
-        # timer can call isRunning() on an already-deleted Worker.
-        worker.finished.connect(lambda tid=task_id: self._workers.pop(tid, None))
-        worker.finished.connect(worker.deleteLater)
+        worker.progressed.connect(self._on_progress, Qt.QueuedConnection)
+        worker.finished.connect(self._worker_finished, Qt.QueuedConnection)
         worker.start()
         self.update_resources()
         return task_id
@@ -142,9 +139,28 @@ class TaskManager(QWidget):
         self.resource_label.setText(text)
 
     # ------------------------------------------------------------------ slots
+    @Slot()
+    def _worker_finished(self) -> None:
+        worker = self.sender()
+        task_id = worker.task_id
+        on_result, on_error = self._callbacks.pop(task_id)
+        try:
+            if self._stopping:
+                return
+            if worker.error:
+                self._on_failed(task_id, worker.error)
+                if on_error:
+                    on_error(worker.error)
+            else:
+                self._on_done(task_id, worker.result, on_result)
+        finally:
+            self._workers.pop(task_id, None)
+            worker.deleteLater()
+
+    @Slot(str, int, str)
     def _on_progress(self, task_id: str, percent: int, message: str) -> None:
         row = self._rows.get(task_id)
-        if row is None:
+        if self._stopping or row is None:
             return
         bar = self.table.cellWidget(row, 1)
         if isinstance(bar, QProgressBar):
@@ -204,21 +220,12 @@ class TaskManager(QWidget):
     def _clear_finished(self) -> None:
         keep = []
         for task_id, row in sorted(self._rows.items(), key=lambda item: -item[1]):
-            worker = self._workers.get(task_id)
-            if self._worker_running(worker):
+            # Keep the row until the queued finished slot has read its result.
+            if task_id in self._workers:
                 keep.append(task_id)
                 continue
             self.table.removeRow(row)
-            self._workers.pop(task_id, None)
         self._rows = {task_id: index for index, task_id in enumerate(reversed(keep))}
-        # rebuild row mapping after removals
-        self._rows = {}
-        for row in range(self.table.rowCount()):
-            name = self.table.item(row, 0).text() if self.table.item(row, 0) else ""
-            for task_id, worker in self._workers.items():
-                if worker.name == name:
-                    self._rows[task_id] = row
-                    break
 
     def timerEvent(self, event) -> None:  # noqa: N802 - Qt API
         for task_id, row in list(self._rows.items()):
@@ -228,8 +235,7 @@ class TaskManager(QWidget):
                 self.table.setItem(row, 3, item)
         self.update_resources()
 
-    def shutdown(self) -> None:
-        for worker in list(self._workers.values()):
-            if self._worker_running(worker):
-                worker.cancel()
-                worker.wait(1500)
+    def request_shutdown(self) -> None:
+        self._stopping = True
+        for worker in self._workers.values():
+            worker.cancel()

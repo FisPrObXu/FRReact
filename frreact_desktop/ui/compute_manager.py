@@ -566,7 +566,11 @@ class ComputeManagerPage(QWidget):
         from PySide6.QtGui import QColor
         from ..core.gem_queue import held_by
         hold=held_by(jobs)
-        active=[r['name'] for r in jobs if r['status']=='RUNNING']
+        active=[]
+        for r in jobs:
+            if r['status']=='RUNNING':
+                _,trial,note=clocks[r['id']][0]
+                active.append(r['name']+(' · '+note if trial and note!='试算中' else ''))
         waiting=sum(r['status']=='QUEUED' for r in jobs)
         self.scheduler_label.setText(f"CT  ·  {'、'.join(active) or '无在算'}  ·  排队 {waiting}")
         if hold:

@@ -68,6 +68,12 @@ class ControlStrip(QScrollArea):
                 group.setVisible(visible)
                 if not visible:
                     continue
+                # A selector may have been hidden while its whole group was
+                # absent from the layout. Qt can cache a zero-height size hint
+                # until a later window resize or language change.
+                group.layout().invalidate()
+                group.setMinimumHeight(max((w.minimumSizeHint().height() for w in widgets
+                                            if not w.isHidden()), default=0))
                 need=group.minimumSizeHint().width()
                 if line and occupied+need>width:
                     lines.append(line)
@@ -87,6 +93,7 @@ class ControlStrip(QScrollArea):
                 for group in line:
                     row.addWidget(group)
                 self.grid.addLayout(row,i,0)
+        self.grid.invalidate()
         height=self.grid.minimumSize().height()
         if self.grid.minimumSize().width()>width:
             height+=self.horizontalScrollBar().sizeHint().height()

@@ -2,6 +2,8 @@
 
 ## Continuous T/P databases
 
+The desktop installer builds **PyGCC_SPEQ23** locally. Select it in the component search to check individual aqueous, gas or solid standards and water. Enter 225–340 °C and 17.70–18.68 MPa absolute. Blank entries are unavailable at the selected state. Keep the equation, source and status with any exported log K. Gas standard states require a separate fugacity model for working pressures. Additional registered databases and histories below require separate data and solver installations.
+
 Open **Database Manager → PhreeqcRM → Continuous T/P databases…**. New compatible 23-mineral HT histories default to **SUPCRTBL_HT** in liquid water at 225–340 °C and 17–20 MPa absolute. Ti(IV) hydrolysis constants above 300 °C rely on a conditional extrapolation.
 
 - **Calculate aqueous state** combines G, W and N by recipe water mass. Fractions must sum to one. The program speciates fresh feeds at the specified temperature and pressure without mineral transfer. A dash marks an unavailable saturation index.

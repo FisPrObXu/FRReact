@@ -3,11 +3,25 @@ import json
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from io import BytesIO
 import numpy as np
 from geochemistry.v250.ct_verification_store import hashfile,load
 from geochemistry.v250.runtime_checkpoint import Checkpoint as Native
 from geochemistry.v250.gem_system import require,fingerprint
 from .object_model import FieldSet,VariableDescriptor,Checkpoint
+
+
+def _snapshot_faces(snapshot, add):
+    """Carry signed face rates beyond checkpoint rotation, in native ZYX."""
+    from geochemistry.v250.gem_faces import internal
+    shape = tuple(snapshot.manifest['shape_zyx'])
+    hydraulic = json.loads(snapshot.read_artifact('feedback.json'))['after']
+    with np.load(BytesIO(snapshot.read_artifact('darcy.npz')), allow_pickle=False) as data:
+        faces = internal(data, shape, hydraulic, exact=True)
+    for i, (axis, face) in enumerate(zip('zyx', faces, strict=True)):
+        padded = np.full(shape, np.nan)
+        np.moveaxis(padded, i, 0)[:-1] = np.moveaxis(face, i, 0)
+        add(f'darcy_q{axis}_m3_s', padded, 'm³/s', 'hydraulics', f'Darcy +{axis} · 内面有向流量')
 
 
 def register(cat,root,tag,*,snapshot=None,explicit=False):
@@ -84,6 +98,8 @@ def register(cat,root,tag,*,snapshot=None,explicit=False):
         for k,x in zip(model['components'],z['storage_mol'].T,strict=True):
             add('mobile_'+k,x[:n],'mol','aqueous',k+' 移动水储量')
             add('film_'+k,expand(x[n:]),'mol','aqueous',k+' 膜水储量')
+    if snapshot is not None and 'darcy.npz' in man['artifacts']:
+        _snapshot_faces(snapshot, add)
     require(not target.is_symlink(),'Invalid field path')
     if not target.exists():
         with NamedTemporaryFile(dir=root,delete=False) as f:
@@ -158,7 +174,7 @@ def registered(cat, run_id, field_id):
 
 
 def grid_csv(cat, run_id, field_id, destination):
-    """Export verified stage arrays. Empty film values denote absent domains."""
+    """Empty cells mark absent film domains or unsaved outer face values."""
     import csv
     cp,row,meta = registered(cat,run_id,field_id)
     dest = Path(destination)
@@ -172,8 +188,15 @@ def grid_csv(cat, run_id, field_id, destination):
         require(set(keys)==set(z.files) and all(v['member']==k for k,v in keys.items()),
                 '逐格变量与已登记清单不符')
         values = [z[k] for k in keys]
-    require(all(v.shape==shape and not np.isinf(v).any() and
-                (k.startswith('film_') or not np.isnan(v).any()) for k,v in zip(keys,values)),
+    def valid(key, values):
+        if values.shape != shape or np.isinf(values).any():
+            return False
+        for i, axis in enumerate('zyx'):
+            if key == f'darcy_q{axis}_m3_s':
+                faces = np.moveaxis(values, i, 0)
+                return np.isfinite(faces[:-1]).all() and np.isnan(faces[-1]).all()
+        return key.startswith('film_') or not np.isnan(values).any()
+    require(all(valid(k, v) for k,v in zip(keys, values)),
             '场维度或数值异常')
     _,ny,nx=shape
     prefix = [run_id,model['sample'],row['stage'],row['time_s'],cp.manifest['id']]

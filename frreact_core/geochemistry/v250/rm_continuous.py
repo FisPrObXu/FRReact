@@ -9,7 +9,7 @@ import numpy as np
 from ..continuous_ht import PRIMARY, check_tp, verified
 from . import gem_conditions, gem_design, rm_ht_plan
 from .gem_system import canonical, fingerprint, require
-from .rm_ht_database import extend, params
+from .rm_ht_database import extend, params, database
 from .rm_ht_cell import calibrate
 from .rm_ht_reaction import Reactor
 
@@ -22,6 +22,18 @@ def standard(source, tc, mpa):
     return json.loads(canonical(table))
 
 
+def calibrated(t, meta, scratch):
+    """Project an independent HT point using the W and G reference fluids."""
+    phases, keys, w = meta["minerals"], meta["elements"], meta["assays"]
+    water = gem_design.solution(Path(scratch)/"W", t, w["W"], "NaCl")
+    t = extend(t)
+    ab = params(t, water)
+    shift = calibrate(t, phases, keys, ab, w["G"])
+    t["rm_ht"].update(gamma=list(ab), correction=shift,
+                      identity=fingerprint(database(t, phases, ab, shift)))
+    return t
+
+
 def preview(tc, mpa, fractions=(0., 1., 0.)):
     """Aqueous equilibrium only. No solids transfer and no implicit heat balance."""
     path, meta, _ = verified(PRIMARY)
@@ -32,11 +44,7 @@ def preview(tc, mpa, fractions=(0., 1., 0.)):
     require(f.shape == (3,) and np.isfinite(f).all() and min(f) >= 0 and abs(f.sum()-1) < 1e-12,
             "G, W and N water fractions must be nonnegative and sum to 1")
     with TemporaryDirectory() as scratch:
-        water = gem_design.solution(Path(scratch)/"W", t, w["W"], "NaCl")
-        t = extend(t)
-        ab = params(t, water)
-        shift = calibrate(t, phases, keys, ab, w["G"])
-        t["rm_ht"].update(gamma=list(ab), correction=shift)
+        t = calibrated(t, meta, scratch)
         reactor = Reactor(dict(table=t, phases=phases, keys=keys))
         inventory = np.array([[w[b]["inventory"].get(k, 0.) for k in keys] for b in "GWN"])
         state = reactor.solve(f @ inventory)

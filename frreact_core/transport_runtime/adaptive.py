@@ -26,7 +26,7 @@ import numpy as np
 from transport_runtime.transition import publish_saved_transition
 from transport_runtime.advance import advance, flow_at, layout_for, model_identity, prepare_transport, transport_field
 from transport_runtime.reaction import ROOT, native_setup
-from geochemistry.v250 import interface_checkpoint, interface_package, interface_timestep as timestep, reaction_partitions
+from geochemistry.v250 import interface_checkpoint, interface_package, interface_timestep as timestep, reaction_partitions, step_clock
 from geochemistry.v250.mpi_reaction_transport import MpiPartitionedReaction
 from geochemistry.v250.runtime_archive import CheckpointArchive
 from geochemistry.v250.runtime_checkpoint import RollingStore, json_bytes
@@ -208,21 +208,19 @@ def configure(package, stage_spec, duration, limits, *, preceding=None, match_tr
 
 
 def aligned_stage_end(clock, stage_end, wanted, limits):
-    """Leave a legal final step and hit the exact registered transition time."""
-    minimum = limits['minimum_s']
-    remaining = stage_end-clock
-    tolerance = 4*math.ulp(stage_end)
-    if remaining < minimum-tolerance:
-        raise ValueError('Remaining stage interval is shorter than the minimum coupling step')
-    if remaining <= wanted+tolerance:
-        return stage_end
-    if remaining-wanted < minimum-tolerance:
-        if remaining < 2*minimum-tolerance:
-            if remaining > limits['maximum_s']+tolerance:
-                raise ValueError('Stage endpoint cannot be reached within both coupling step bounds')
-            return stage_end
-        return stage_end-minimum
-    return clock+wanted
+    """Public entry for a stage with a reserved final step."""
+    return step_clock.plan(clock,stage_end,wanted,limits).end_s
+
+
+def restored_wanted(record, clock, plan, limits):
+    wanted = record['next'].get('wanted_s', limits['initial_s'])
+    if limits['minimum_s'] <= wanted <= limits['maximum_s']:
+        return wanted
+    start, end = record['interval_s']
+    if end != clock:
+        raise ValueError('Adaptive restart differs from its committed clock')
+    tail = 'stage_endpoints' not in plan and any(s['end_s'] == end for s in plan['schedule'])
+    return step_clock.restored_request(wanted, start, end, record['dt_s'], limits, short_tail=tail)
 
 
 def retain_stage_checkpoint(workspace, plan, checkpoint):
@@ -512,7 +510,8 @@ def run(data, origin, plan, workspace, *, stop_after=None, stage_committed=None,
                     append_record(ledger, dict(event='implementation_transition', clock_s=clock,
                         checkpoint=head.manifest['id'], previous_source_sha256=old_source,
                         implementation_source_sha256=new_source))
-            wanted = runtime.get('wanted_s', limits['initial_s'])
+            wanted = (limits['initial_s'] if head is None else
+                      restored_wanted(state_data['checks']['adaptive'], clock, plan, limits))
             qualified = runtime.get('qualified_s', 0.)
             previous_stage = runtime.get('stage')
             growth_delay = runtime.get('growth_delay', 0)
@@ -575,17 +574,10 @@ def run(data, origin, plan, workspace, *, stop_after=None, stage_committed=None,
                 if (data['feed'], data['temperature']) != (stage['fluid'], stage['temperature_C']):
                     data.pop('shared_capacity_price_hint', None)
                 data.update(feed=stage['fluid'], temperature=stage['temperature_C'])
-                proposed_end = clock + wanted
                 stage_end = stage['end_s']
-                end = stage_end if proposed_end >= stage_end - 4 * math.ulp(stage_end) else proposed_end
-                if 'stage_endpoints' in plan:
-                    end = aligned_stage_end(clock, stage_end, wanted, limits)
-                duration = end - clock
-                if duration <= 0.:
-                    raise ValueError('The clock cannot represent the requested accepted interval')
-                if 'stage_endpoints' in plan and (duration < limits['minimum_s'] - 4*math.ulp(end)
-                        or duration > limits['maximum_s'] + 4*math.ulp(end)):
-                    raise ValueError('The aligned stage step lies outside the registered duration bounds')
+                step_plan = step_clock.plan(clock,stage_end,wanted,limits,reserve='stage_endpoints' in plan)
+                end = step_plan.end_s
+                duration = step_plan.duration_s
                 started = perf_counter()
                 initial_work = engine.runtime_report()['workers']
                 transport_policy = plan['transport_policy']
@@ -637,7 +629,7 @@ def run(data, origin, plan, workspace, *, stop_after=None, stage_committed=None,
                                 if duration > qualified * (1. + 1e-12):
                                     save_full()
                                     rewind()
-                                    mid = clock + duration / 2
+                                    mid = step_clock.partition(clock,end,2)[1]
                                     first, _, first_checks, _ = trial(data, model, engine, state, clock, mid,
                                                                       step/'half-1', half_substeps)
                                     fine, _, fine_checks, _ = trial(data, model, engine, first, mid, end,
@@ -703,7 +695,7 @@ def run(data, origin, plan, workspace, *, stop_after=None, stage_committed=None,
                     else:
                         # Research mode: the step was accepted by the native/transport/storage and
                         # legality checks. Grow geometrically after consecutive accepted steps.
-                        accepted_at_wanted = timestep.close(end, proposed_end)
+                        accepted_at_wanted = timestep.close(end, clock + step_plan.requested_s)
                         maximum = limits['maximum_s']
                         if accepted_at_wanted and duration < maximum*(1.-1e-12):
                             growth_streak += 1
@@ -720,6 +712,9 @@ def run(data, origin, plan, workspace, *, stop_after=None, stage_committed=None,
                             growth_streak = 0
                         growth_delay = 0
                         rejected_sizes.clear()
+                    # The measured last interval may be a short event tail.
+                    # Only the following proposal is constrained here.
+                    wanted = max(limits['minimum_s'], min(limits['maximum_s'], wanted))
                     checks['adaptive'] = dict(interval_s=[clock,end], stage=stage_index, dt_s=duration,
                         transport_substeps=checks['transport']['substeps'], wall_s=perf_counter()-started,
                         embedded_transport_substeps=([half_substeps, half_substeps] if certificate is not None else None),

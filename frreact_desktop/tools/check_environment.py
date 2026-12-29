@@ -139,6 +139,9 @@ def check_paths() -> None:
 
 
 def check_remote_viewer() -> None:
+    # The viewer uses X11. os.kill(pid, 0) can terminate a Windows process.
+    if os.name == "nt":
+        return
     pid_file = ROOT / "var" / "run" / "viewer.pid"
     url_file = ROOT / "var" / "run" / "viewer.url"
     if not pid_file.is_file():

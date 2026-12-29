@@ -209,19 +209,28 @@ class ResourceProbe:
 
     def budget(self) -> Budget:
         cores = os.cpu_count() or 1
-        try:
-            load = float(Path("/proc/loadavg").read_text().split()[0])
-        except (OSError, ValueError, IndexError):
-            load = 0.0
-        memory_total = memory_available = 0.0
-        try:
-            for line in Path("/proc/meminfo").read_text().splitlines():
-                if line.startswith("MemTotal:"):
-                    memory_total = float(line.split()[1]) / 1024 / 1024
-                elif line.startswith("MemAvailable:"):
-                    memory_available = float(line.split()[1]) / 1024 / 1024
-        except OSError:
-            pass
+        memory_total = memory_available = load = 0.0
+        if os.name == "nt":
+            try:
+                import psutil
+                ram = psutil.virtual_memory()
+                memory_total, memory_available = ram.total / 2**30, ram.available / 2**30
+                load = psutil.getloadavg()[0]
+            except (ImportError, OSError):
+                pass
+        else:
+            try:
+                load = float(Path("/proc/loadavg").read_text().split()[0])
+            except (OSError, ValueError, IndexError):
+                pass
+            try:
+                for line in Path("/proc/meminfo").read_text().splitlines():
+                    if line.startswith("MemTotal:"):
+                        memory_total = float(line.split()[1]) / 1024 / 1024
+                    elif line.startswith("MemAvailable:"):
+                        memory_available = float(line.split()[1]) / 1024 / 1024
+            except OSError:
+                pass
         cores_available = max(0, int(cores - round(load)))
         campaign_active = False
         note = ""

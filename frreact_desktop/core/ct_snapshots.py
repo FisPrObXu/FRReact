@@ -59,6 +59,7 @@ def read_times(root):
 def times(req,values,accepted=0.):
     from transport_runtime.contract import LIMITS
     from geochemistry.v250.gem_coupling_clock import limits
+    from geochemistry.v250.step_clock import valid_gap
     spec=req['plan'].get('mineral_kinetics',{})
     minimum=limits(LIMITS,spec.get('passage'))['minimum_s'] if 'wetted' in spec else LIMITS['minimum_s']
     ends={0.,*(s['end_s'] for s in req['schedule'])}
@@ -66,7 +67,8 @@ def times(req,values,accepted=0.):
     require(all(math.isfinite(x) and accepted<x<max(ends) for x in result),
             'Snapshot times must be in the remaining simulation interval')
     boundaries=sorted({accepted,*result,*[x for x in ends if x>accepted]})
-    require(all(b-a>=minimum-4*math.ulp(b) for a,b in zip(boundaries,boundaries[1:])),
+    require(all(valid_gap(a,b,minimum,strict=bool(spec.get('passage')))
+                for a,b in zip(boundaries,boundaries[1:])),
             f'Allow at least {minimum:g} s between outputs, the last accepted time and stage boundaries')
     return result
 

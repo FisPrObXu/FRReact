@@ -31,6 +31,22 @@ class Relaxation:
     iterations: int
     timing: dict | None = None
     transport_pressure: np.ndarray | None = None
+    transport_pressure_tail: np.ndarray | None = None
+
+
+def _two_sum(x, y):
+    """Return the rounded sum and the part lost in that addition (TwoSum)."""
+    total = x + y
+    y_high = total - x
+    return total, (x - (total - y_high)) + (y - y_high)
+
+
+def pressure_order(pressure, tail=None, *, descending=False):
+    """Order by the same pressure expansion that generated the face fluxes."""
+    high = -pressure if descending else pressure
+    if tail is None:
+        return np.argsort(high, kind='stable')
+    return np.lexsort((-tail if descending else tail, high))
 
 
 def _pressure_increment(jac, error, timing, *, force_direct=False):
@@ -93,6 +109,41 @@ def conductances(permeability_m2, spacing_zyx_m, viscosity_Pa_s, open_x):
     return np.concatenate(a),np.concatenate(b),np.concatenate(t),boundary,boundary_t
 
 
+def hydraulic_labels(n, a, b, conductance):
+    """Label open contacts. Explicit zeros in a face stencil are not edges."""
+    if not np.all(np.isfinite(conductance) & (conductance >= 0.)):
+        raise ValueError('Invalid internal hydraulic conductance')
+    keep = conductance > 0.
+    graph = coo_matrix((np.ones(np.count_nonzero(keep), bool), (a[keep], b[keep])),
+                       shape=(n, n)).tocsr()
+    return connected_components(graph, directed=False)
+
+
+def _sealed_reference(water, initial, edges):
+    """Local origin for each pocket, in units of the bulk modulus.
+
+    Sum w_i exp(p_eq - p_i) = sum w_i within each sealed component.
+    Centering preserves the small gradients needed for finite-time transfer.
+    """
+    a, b, g, ports, exterior = edges
+    if not np.all(np.isfinite(exterior) & (exterior >= 0.)):
+        raise ValueError('Invalid exterior hydraulic conductance')
+    count, group = hydraulic_labels(len(water), a, b, g)
+    sealed = np.ones(count, bool)
+    sealed[group[ports[exterior > 0.]]] = False
+    ids = np.flatnonzero(sealed[group])
+    if not ids.size:
+        return None
+    _, first, local = np.unique(group[ids], return_index=True, return_inverse=True)
+    w = water[ids]
+    mass = np.bincount(local, weights=w)
+    # Use an actual member as origin, so a singleton needs no arithmetic shift.
+    center = initial[ids[first]][local]
+    relative = initial[ids] - center
+    shift = -np.log1p(np.bincount(local, weights=w*np.expm1(-relative))/mass)
+    return ids, ids[first], center + shift[local], relative - shift[local]
+
+
 def relax(volume_m3, water_kg, solute_mol, pressure_Pa, edges, *,
           duration_s, bulk_modulus_Pa, pressure_floor_Pa, reference_pressure_Pa,
           reservoir_pressure_Pa=None,reservoir_mol_kg=None,
@@ -141,68 +192,100 @@ def relax(volume_m3, water_kg, solute_mol, pressure_Pa, edges, *,
                   shape=(n,n)).tocsr()
     timing['operator_wall_s']=perf_counter()-start
 
-    def transfers(p):
-        flux=internal*(p[a]-p[b])
-        exchange=port*(p[boundary]-ext)
+    def transfers(p, tail):
+        difference=p[a]-p[b]
+        drop=p[boundary]-ext
+        if tail is not None:
+            difference+=tail[a]-tail[b]
+            drop+=tail[boundary]
+        flux=internal*difference
+        exchange=port*drop
         div=(np.bincount(a,weights=flux,minlength=n)-np.bincount(b,weights=flux,minlength=n)
              +np.bincount(boundary,weights=exchange,minlength=n))
         return flux,exchange,div
 
-    def residual(p):
-        return water*np.expm1(p-initial)+transfers(p)[2]
+    def displacement(p, tail):
+        return p-initial if tail is None else (p-initial)+tail
+
+    def residual(p, tail):
+        return water*np.expm1(displacement(p,tail))+transfers(p,tail)[2]
 
     pressure_offset=0.
     pressure=initial.copy()
-    if not boundary.size:
-        # Each sealed component has its own mean pressure. Center around its
-        # mass-conserving uniform pressure so small gradients do not lose
-        # precision by subtraction from a large common pressure shift.
-        _,group=connected_components(lap,directed=False)
-        component_mass=np.bincount(group,weights=water)
-        center=np.bincount(group,weights=water*initial)/component_mass
-        relative=initial-center[group]
-        uniform_change=-np.log1p(np.bincount(group,weights=water*np.expm1(-relative))/component_mass)
-        pressure_offset=(center+uniform_change)[group]
-        initial=relative-uniform_change[group]
-        pressure=np.zeros_like(initial)
-    def damped_update(step, norm):
+    tail=None
+    pockets = _sealed_reference(water, initial, edges)
+    if pockets is not None:
+        ids, _, offset, relative = pockets
+        pressure_offset = np.zeros_like(initial)
+        pressure_offset[ids] = offset
+        initial[ids] = relative
+        pressure[ids] = 0.
+    def damped_update(step, norm, *, compensated=False):
         damping=1.
         while damping>=1/256:
-            trial=pressure+damping*step
-            if (np.all(np.isfinite(trial)) and np.max(trial-initial)<1.
-                    and np.max(np.abs(residual(trial))/water)<norm):
-                return trial
+            if compensated or tail is not None:
+                trial,low=_two_sum(pressure,damping*step)
+                if tail is not None:
+                    trial,low=_two_sum(trial,low+tail)
+            else:
+                trial,low=pressure+damping*step,None
+            if (np.all(np.isfinite(trial)) and np.max(displacement(trial,low))<1.
+                    and np.max(np.abs(residual(trial,low))/water)<norm):
+                return trial,low
             damping*=.5
         return None
 
     for iterations in range(1,newton_iteration_limit+1):
-        err=residual(pressure)
+        err=residual(pressure,tail)
         norm=float(np.max(np.abs(err)/water))
         if norm<=relative_mass_tolerance:
             break
-        jac=lap+diags(water*np.exp(pressure-initial))
+        jac=lap+diags(water*np.exp(displacement(pressure,tail)))
         multigrid_before=timing['multigrid_solves']
-        trial=damped_update(_pressure_increment(jac,err,timing),norm)
+        step=_pressure_increment(jac,err,timing)
+        trial=damped_update(step,norm)
         if trial is None and timing['multigrid_solves']>multigrid_before:
             timing['direct_fallbacks']+=1
-            trial=damped_update(_pressure_increment(jac,err,timing,force_direct=True),norm)
+            step=_pressure_increment(jac,err,timing,force_direct=True)
+            trial=damped_update(step,norm)
+        if trial is None and tail is None:
+            # A tiny pressure update can still move appreciable mass on a
+            # highly conductive face. Retry the same Newton step retaining
+            # its lost low bits. Use the actual transport fluxes in the test.
+            trial=damped_update(step,norm,compensated=True)
+            if trial is not None:
+                timing['pressure_compensation']=dict(
+                    method='two-sum/1',iteration=iterations,stalled_relative=norm,
+                    target=relative_mass_tolerance,worst_cell=int(np.argmax(np.abs(err)/water)))
         if trial is None:
             raise ValueError(f'Storage redistribution stalled at relative mass residual {norm:.6g} (target {relative_mass_tolerance:.6g})')
-        pressure=trial
+        pressure,tail=trial
     else:
         raise ValueError('Storage redistribution did not converge')
 
-    flux,port_out,div=transfers(pressure)
+    flux,port_out,div=transfers(pressure,tail)
+    final_error=water*np.expm1(displacement(pressure,tail))+div
+    if not np.all(np.isfinite(final_error) & (np.abs(final_error)/water<=relative_mass_tolerance)):
+        raise ValueError('Storage fluxes fail the per-cell EOS mass check')
+    if tail is not None:
+        proof=timing['pressure_compensation']
+        proof.update(final_relative=float(np.max(np.abs(final_error)/water)),
+                     final_iteration=iterations,max_tail=float(np.max(np.abs(tail))))
+        if timing.get('petsc_solves'):
+            timing['petsc_solves'][-1]['pressure_compensation']=proof
     final_water=water-div
     final_pressure=reference_pressure_Pa+scale*(pressure_offset+pressure)
+    if pockets is not None:
+        isolated = ids[d[ids] == 0.]
+        final_pressure[isolated] = p0[isolated]
     if np.any(final_water<=0) or np.any(final_pressure<pressure_floor_Pa):
         raise ValueError('Storage redistribution left the declared saturated liquid state')
     transport_start=perf_counter()
     final_stock,boundary_solutes=advect_mass(stock,water,final_water,a,b,flux,boundary,port_out,endmember,
-                                           reduced_pressure=pressure)
+                                           reduced_pressure=pressure,pressure_tail=tail)
     timing.update(solute_transport_wall_s=perf_counter()-transport_start,wall_s=perf_counter()-start)
     return Relaxation(final_pressure,final_water,final_stock,flux,port_out,boundary_solutes,
-                      float(np.max(np.abs(residual(pressure)))),iterations,timing,pressure)
+                      float(np.max(np.abs(final_error))),iterations,timing,pressure,tail)
 
 
 def _bath_diagonal(n, a, b, ports, internal, boundary):
@@ -231,7 +314,14 @@ def equilibrated_bath(volume_m3, water_kg, solute_mol, provisional_pressure_Pa, 
     if not len(ports) or np.any(water_kg <= 0.) or np.any(volume_m3 <= 0.):
         raise ValueError('Static A0 pressure closure needs connected saturated storage and bath ports')
     density = water_kg / volume_m3
-    water_target = water_kg * np.exp((bath_pressure_Pa - provisional_pressure_Pa) / bulk_modulus_Pa)
+    final_pressure = np.full(len(water_kg), bath_pressure_Pa, dtype=float)
+    initial = (provisional_pressure_Pa - bath_pressure_Pa) / bulk_modulus_Pa
+    pockets = _sealed_reference(water_kg, initial, edges)
+    if pockets is not None:
+        ids, roots, offset, relative = pockets
+        final_pressure[ids] = bath_pressure_Pa + bulk_modulus_Pa*offset
+        initial[ids] = relative
+    water_target = water_kg * np.exp(-initial)
     internal = conductance * np.sqrt(density[a] * density[b])
     boundary = port_conductance * density[ports]
     n = len(water_kg)
@@ -244,10 +334,22 @@ def equilibrated_bath(volume_m3, water_kg, solute_mol, provisional_pressure_Pa, 
     system = coo_matrix((np.r_[diagonal, -internal, -internal],
                          (np.r_[np.arange(n), a, b], np.r_[np.arange(n), b, a])),
                         shape=(n, n)).tocsc()
+    rhs = water_kg - water_target
+    if pockets is not None:
+        # Remove only the constant null mode of the integrated transfer
+        # potential. Check the original mass equation even at the gauge rows.
+        free = np.ones(n)
+        free[roots] = 0.
+        mask = diags(free)
+        scale = np.where(diagonal > 0., diagonal, 1.)
+        system = (mask @ system @ mask + diags((1.-free)*scale)).tocsc()
+        rhs[roots] = 0.
+        isolated = ids[diagonal[ids] == 0.]
+        final_pressure[isolated] = provisional_pressure_Pa[isolated]
     if world is None:
-        potential = spsolve(system, water_kg - water_target)
+        potential = spsolve(system, rhs)
     else:
-        potential, _ = world.solve(system, water_kg-water_target, 'static_storage_bath', symmetric=True)
+        potential, _ = world.solve(system, rhs, 'static_storage_bath', symmetric=True)
     flux = internal * (potential[a] - potential[b])
     port_out = boundary * potential[ports]
     divergence = (np.bincount(a, weights=flux, minlength=n) - np.bincount(b, weights=flux, minlength=n)
@@ -266,11 +368,12 @@ def equilibrated_bath(volume_m3, water_kg, solute_mol, provisional_pressure_Pa, 
     endmember = np.broadcast_to(bath_mol_kg, (len(ports), solute_mol.shape[1]))
     dissolved, exchange = advect_mass(solute_mol, water_kg, accepted_water,
                                        a, b, flux, ports, port_out, endmember)
-    return Relaxation(np.full(n, bath_pressure_Pa), accepted_water, dissolved, flux, port_out,
+    return Relaxation(final_pressure, accepted_water, dissolved, flux, port_out,
                       exchange, float(residual.max()), 1)
 
 
-def advect_mass(solute_mol, water, final_water, a, b, flux, boundary, port_out, endmember, *, reduced_pressure=None):
+def advect_mass(solute_mol, water, final_water, a, b, flux, boundary, port_out, endmember, *,
+                reduced_pressure=None, pressure_tail=None):
     """Apply contemporaneous upwind mixing to a conservative solvent transfer."""
     n=len(water)
     tails=np.where(flux>=0,a,b)
@@ -291,7 +394,7 @@ def advect_mass(solute_mol, water, final_water, a, b, flux, boundary, port_out, 
         else:
             concentration, _ = linear_world().solve(transport,rhs,'storage_solute_redistribution')
     else:
-        order=np.argsort(-reduced_pressure,kind='stable')
+        order=pressure_order(reduced_pressure,pressure_tail,descending=True)
         position=np.empty(n,dtype=int)
         position[order]=np.arange(n)
         active=amounts>0.
@@ -302,10 +405,14 @@ def advect_mass(solute_mol, water, final_water, a, b, flux, boundary, port_out, 
         transport=coo_matrix((np.r_[diag[order],-amounts[active]],
                               (np.r_[np.arange(n),row],np.r_[np.arange(n),col])),shape=(n,n)).tocsr()
         concentration=np.empty_like(rhs)
-        if linear_world() is None:
+        world = linear_world()
+        if world is None:
             concentration[order]=spsolve_triangular(transport,rhs[order],lower=True)
+        elif getattr(world, 'ordered_storage', None) in ('auto', 'backup'):
+            from .storage_substitution import solve
+            concentration[order] = solve(world, transport, rhs[order], backup=world.ordered_storage == 'backup')
         else:
-            concentration[order], _ = linear_world().solve(transport,rhs[order],'storage_solute_redistribution')
+            concentration[order], _ = world.solve(transport,rhs[order],'storage_solute_redistribution')
     final_stock=concentration*final_water[:,None]
     boundary_solutes=out_mass[:,None]*concentration[boundary]-in_mass[:,None]*endmember
     if (not np.isfinite(final_stock).all() or not np.allclose(final_stock.sum(axis=0)+boundary_solutes.sum(axis=0),

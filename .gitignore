@@ -15,3 +15,6 @@ __pycache__/
 /dist/
 /.installed
 /.package
+/runtime/
+/bin/frreact.exe
+/frreact_core/geochemistry/runtime_assets/databases/

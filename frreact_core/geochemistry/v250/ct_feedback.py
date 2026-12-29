@@ -24,8 +24,11 @@ def chemical_balance(contacts, updated, liquid):
     solvent[layout.cells] += contacts.dose[layout.n_mobile:]
     limits = 1.e-11*before + 1.e-12*solvent[:,None]
     require((abs(delta)<=limits).all(),'Combined aqueous and solid inventory mismatch')
+    # Dry, idle owners have exactly zero tolerance. They have already
+    # passed the componentwise test above, including the zero-limit case.
+    fraction=np.divide(abs(delta),limits,out=np.zeros_like(delta),where=limits>0.)
     return dict(peak_local_mol=float(abs(delta).max()),
-                peak_local_fraction=float((abs(delta)/limits).max()),
+                peak_local_fraction=float(fraction.max()),
                 element_change_mol=delta.sum(axis=0).tolist())
 
 

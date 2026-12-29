@@ -239,11 +239,27 @@ def close_grid(world,p,state,folder,dest,*,interval=None,lifecycle=None,renewal=
                     requested=getattr(p,'step_end_requested',None)
                     clock.amr_step(report['reaction_clock'],last,interval,report,
                                    diagnostic_only=requested is not None)
-                    if requested is not None:
+                    if renewal is not None and 'repeats' not in report['renewal']['window']:
+                        from .rm_cycle import step_end_feedback
+                        from .rm_throughflow import VERSION, CONTACT_RULE, recover_growth
+                        require(report['renewal']['version']==VERSION and engine=='PhreeqcRM',
+                                'Unknown throughflow model')
+                        c=report['reaction_clock']
+                        step_end_feedback(c,step_limits,requested or interval['duration_s'],
+                                          getattr(p,'kinetic_retry',False))
+                        c.update(growth_policy=VERSION,reaction_sampling='integrated_throughflow')
+                        if interval['renewal'].get('parcel_contact')==CONTACT_RULE:
+                            recover_growth(c,last,interval['renewal']['control'],
+                                           minimum_s=step_limits['minimum_s'],feedback=report)
+                        report['free_water_change_kg']=report['renewal']['integrated_solvent_change_kg']
+                    elif requested is not None:
                         from .rm_cycle import step_end_feedback
                         require(renewal is None and engine=='PhreeqcRM','Mixed reaction sampling')
                         step_end_feedback(report['reaction_clock'],step_limits,requested,
                                           getattr(p,'kinetic_retry',False))
+                        if 'residence' in p.model:
+                            report['reaction_clock'].update(growth_policy=p.model['residence']['version'],
+                                                           reaction_sampling='resolved_transition')
                     elif renewal is not None:
                         from .rm_cycle import feedback
                         feedback(report,step_limits)
@@ -253,6 +269,13 @@ def close_grid(world,p,state,folder,dest,*,interval=None,lifecycle=None,renewal=
                     elif getattr(p,'renewal_enabled',False):
                         from .rm_cycle import resolved_feed
                         resolved_feed(report,step_limits)
+                    # A terminal snapshot may measure a few clock ULPs below
+                    # the minimum. Never carry that rounding into the next step.
+                    c=report['reaction_clock']
+                    if c['next_s']==c['duration_s']<step_limits['minimum_s']:
+                        from .step_clock import restored_request
+                        c['next_s']=restored_request(c['next_s'],interval['start_s'],interval['end_s'],
+                                                     c['duration_s'],step_limits)
         if p.end:
             require(meta['controls'].get('mineral_kinetics') == report['mineral_kinetics'],
                     'Different mineral kinetics during feedback')

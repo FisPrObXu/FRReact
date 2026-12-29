@@ -1,11 +1,84 @@
 """Finite, wetted CT mass-action reactions. Positive extents mean precipitation."""
+import json
+from hashlib import sha256
+
 import numpy as np
 
 from .gem_system import require
 from . import gem_amr, rm_precipitation
 from .rm_ht_cell import Cell
-from .rm_ht_database import database, names
+from .rm_ht_database import names, project, render
 from .gem_contact_limits import balance, EPS
+
+BURST_RULE='rm-contact-recovery/1'
+WATER_RULE='rm-feed-speciation/1'
+WARM_RULE='rm-parcel-active-set/1'
+
+
+def _release_tag(record,jobs,seconds,lo,hi,bits):
+    """Scope a proposed first pivot to this dose, ownership and phase support.
+
+    The water receipt already binds the exact point, axes and liquid. Mask
+    only the disposition of the previous upper bounds. Amounts never come
+    from the receipt, even on an exact repeat.
+    """
+    owners=tuple((j['index'],j['dose'],j.get('site_rule'),tuple(j['allowed'])) for j in jobs)
+    tag=sha256(repr((WARM_RULE,owners,seconds)).encode())
+    tag.update(record[0][0])
+    tag.update(record[2])
+    for j in jobs:
+        tag.update(j['mask'].tobytes())
+        tag.update(j['grow'].tobytes())
+    tag.update((lo>0.).tobytes())
+    tag.update((hi>0.).tobytes())
+    tag.update(((lo>0.)&(lo<1.e-12)&(hi==0.)).tobytes())
+    tag.update(bits)
+    return tag.digest()
+
+
+def _release_hint(record,jobs,seconds,lo,hi,slow):
+    if len(record)!=4 or not isinstance(record[3],bytes):
+        return None
+    note=record[3]
+    if len(note)!=len(lo)+32:
+        return None
+    bits=note[:-32]
+    if note[-32:]!=_release_tag(record,jobs,seconds,lo,hi,bits):
+        return None
+    released=np.frombuffer(bits,dtype=np.bool_)
+    if released.any() and not (released & ~((hi>0.)&slow)).any():
+        return released
+    return None
+
+
+def _strict_release(lo,hi,slow,active,lower,x,si):
+    """Only extrapolate a pure release, away from the SI acceptance band."""
+    upper=(hi>0.) & slow
+    released=upper & ~active
+    pinned=(lo>0.) & (lo<1.e-12) & (hi==0.)
+    if (released.any() and not (active & ~upper).any() and np.array_equal(pinned,lower)
+            and np.isfinite(si[upper|lower]).all() and (si[active]>.01).all()
+            and (si[lower]<-.01).all() and (si[released]<-.02).all()
+            and (x[released]==-lo[released]).all()):
+        return released.tobytes()
+    return None
+
+
+def capacity_progress(previous,jobs,changes):
+    """Extend a contracting site iteration, never the physical capacity.
+
+    The released volume changes when the mineral assemblage is re-solved.
+    Compare the worst relative overfill over all owners, including films.
+    A non-contracting block returns to the normal outer cutback path.
+    """
+    worst=0.
+    for job,change in zip(jobs,changes,strict=True):
+        gap,space=balance(job,change)
+        bad=gap < -EPS*space
+        if bad.any():
+            worst=max(worst,float(np.max(-gap[bad]/(space[bad]-gap[bad]))))
+    require(0.<worst<previous,'Shared pore event did not settle')
+    return worst
 
 
 def phase_guess(state):
@@ -15,6 +88,17 @@ def phase_guess(state):
         if state.hint[v]!=-99.99:
             hint[k]=state.hint[v]
     return state.ph,state.pe,hint
+
+
+def replacement_sites(job,release,ilmenite):
+    """Reproduce the archived rm-parcel-contact/1 diagnostic only."""
+    amount=release[ilmenite]
+    if job.get('coupled_replacement') and amount>0.:
+        stock=job['stock'][ilmenite]
+        require(amount<=stock,'Ilmenite release exceeds local stock')
+        space=job['available']+job['release'][:,ilmenite]*(amount/stock)
+        return dict(job,available=space)
+    return job
 
 
 def owner_extent(job,change):
@@ -36,6 +120,7 @@ def owner_extent(job,change):
 
 class Reactor:
     mobile_ti=True
+    illite=None
 
     def __init__(self,config):
         self.config=config
@@ -45,49 +130,154 @@ class Reactor:
         self.temperature=self.table['T_K']
         self.data=self.table['rm_ht']
         self.cell=None
+        # One Reactor belongs to one calibrated point. The solid assemblage,
+        # master basis and equilibrium equations are independent of the
+        # transient log K adjustment. Never retain a liquid or solver state.
+        self._point=self._point_input()
+        self._projection=project(self.table,self.phases)
+        self._database=render(self.table,self.data['gamma'],self._projection,self.data['correction'])
+        self._water_point=sha256(self._point.encode()).digest()
         self.calls=0
+        self.cold_cells=0
+        self.corrections=0
+        self.trace_trials=0
+        self.trace_resolved=0
+        self.warm_trials=0
+        self.warm_accepted=0
         self.reset()
         self.stoich=self.cell.stoich
         self.r=self.phases.index('Rutile')
         self.i=self.phases.index('Ilmenite')
         self.ti=self.keys.index('Ti')
         self.slow=np.array([k not in (*gem_amr.FAST,'Rutile','Quartz') for k in self.phases])
+        if len(self.phases)==24:
+            self.illite=self.phases.index(rm_precipitation.ILLITE)
+            self.slow[self.illite]=False
         self.local=None
         if 'precipitation' in config:
             self.local=rm_precipitation.indices(self.phases,config['precipitation'])
             self.slow[self.local]=False
+            modes=config['precipitation']['modes']
+            self.equilibrium=np.array([modes[k] in ('wet-equilibrium','fast-equilibrium')
+                                       for k in self.phases])
+
+    def _point_input(self):
+        # Preserve dictionary order too: solid formula text follows atom order.
+        return json.dumps((self.table,self.phases,self.keys),allow_nan=False)
+
+    def _database_for(self,extra):
+        require(self.data is self.table['rm_ht'] and self._point_input()==self._point,
+                'Changed HT point requires a new reactor')
+        db=self._database
+        if extra is not None:
+            shifts=self.data['correction']
+            shifts={r['key']:shifts[r['key']]+float(x)
+                    for r,x in zip(self._projection[2],extra,strict=True)}
+            db=render(self.table,self.data['gamma'],self._projection,shifts)
+        return db
+
+    def _new_cell(self,db):
+        cell=Cell(self.table,self.phases,self.keys,db,compact=True,projection=self._projection)
+        self.cold_cells+=1
+        return cell
 
     def reset(self,extra=None):
-        shifts=self.data['correction']
-        if extra is not None:
-            shifts={r['key']:shifts[r['key']]+float(x) for r,x in zip(self.cell.rx,extra)}
-        db=database(self.table,self.phases,self.data['gamma'],shifts)
-        self.cell=Cell(self.table,self.phases,self.keys,db,compact=True)
+        self.cell=self._new_cell(self._database_for(extra))
+        self._adjusted=None
 
-    def solve(self,z,solid=None,guess=(5.,-1.)):
-        for attempt in range(2):
-            self.calls+=1
+    def _correction(self,extra):
+        """Keep the base database isolated from the transient log K values.
+
+        Refresh *all* reactions on all three native instances. The master
+        list, basis, temperature and labels are fixed for this reactor.
+        Never retain the previous solution, stocks or a failed workspace.
+        """
+        db=self._database_for(extra)
+        cell,self._adjusted=self._adjusted,None
+        if cell is not None:
+            text='DELETE\n -all\nEND\n'+db[db.index('SOLUTION_SPECIES\n'):]
             try:
-                d=self.cell.run(z,solid,guess)
-                state=self.cell.audit(d,z,solid)
-                self.calls+=int(getattr(state,'polished',False))
-                # A tiny absolute mass correction can move a nearly depleted
-                # element by orders of magnitude in activity. Use that water
-                # as a guess only. Re-solve the *original* finite assemblage.
-                if (self.local is not None and solid and getattr(state,'polished',False)
-                        and np.any((state.delta>0.) & (abs(state.si)>=.01))):
-                    self.calls+=1
-                    d=self.cell.run(z,solid,phase_guess(state))
-                    state=self.cell.audit(d,z,solid)
-                    self.calls+=int(getattr(state,'polished',False))
-                if state.residual<1.e-4:
-                    return state
-                if not attempt:
-                    self.reset(state.shift)
+                cell.check(cell.node.RunString(True,True,True,text))
+                require(tuple(cell.node.GetSpeciesNames())==self._species,
+                        'Changed RM species order after log K update')
+                cell.db=db
+                return cell
+            except (ValueError,RuntimeError):
+                pass  # Rebuild from the same complete database below.
+        cell=self._new_cell(db)
+        self._species=tuple(cell.node.GetSpeciesNames())
+        return cell
+
+    def _evaluate(self,z,solid,guess):
+        self.calls+=1
+        d=self.cell.run(z,solid,guess)
+        state=self.cell.audit(d,z,solid)
+        self.calls+=int(getattr(state,'polished',False))
+        # A tiny mass correction can move a depleted element by orders of
+        # magnitude in activity. Re-solve the original finite assemblage.
+        if (self.local is not None and solid and getattr(state,'polished',False)
+                and np.any((state.delta>0.) & (abs(state.si)>=.01))):
+            self.calls+=1
+            d=self.cell.run(z,solid,phase_guess(state))
+            state=self.cell.audit(d,z,solid)
+            self.calls+=int(getattr(state,'polished',False))
+        return d,state
+
+    def solve(self,z,solid=None,guess=(5.,-1.),*,receipt=None):
+        if receipt is not None:
+            require(solid is None and guess==(5.,-1.),'Expected an unreacted water')
+        d,state=self._evaluate(z,solid,guess)
+        if not state.residual<1.e-4:
+            self.corrections+=1
+            # The first worker passed its chemical inventory audit. Keep it
+            # isolated. Cell.run deletes all stocks before each explicit input.
+            base,pooled=self.cell,self._adjusted
+            self.cell=self._correction(state.shift)
+            try:
+                try:
+                    d,state=self._evaluate(z,solid,guess)
+                    require(state.residual<1.e-4,'Effective log K / mass action mismatch')
+                except (ValueError,RuntimeError,ArithmeticError):
+                    # A worker can accept the database update but fail on
+                    # the next RunCells. Retry once from a pristine instance
+                    # of that *same* database before the regular cutback.
+                    if self.cell is not pooled:
+                        raise
+                    self.cell=self._new_cell(self.cell.db)
+                    d,state=self._evaluate(z,solid,guess)
+                    require(state.residual<1.e-4,'Effective log K / mass action mismatch')
+                self._adjusted=self.cell
             finally:
-                if attempt:
-                    self.reset()
-        raise ValueError('Effective log K / mass action mismatch')
+                self.cell=base
+        if receipt is not None:
+            receipt['raw']=d.tobytes()
+        return state
+
+    def feed_water(self,z,slot):
+        """Replay only the checked native output for an identical, solid-free input.
+
+        The coordinator owns the slot for one group in a single delivery.
+        Workers can change between parcels. Reconstruct fresh arrays and
+        recheck the original water, charge, SI and mass action on every hit.
+        An optional fourth field only suggests an initial mineral active set.
+        """
+        require(self.cell.db==self._database,'CT water needs the original database')
+        key=(self._water_point,z.dtype.str,z.shape,z.tobytes())
+        saved=slot.get('record')
+        if saved is not None and saved[0]==key:
+            _,raw,digest=saved[:3]
+            require(sha256(raw).digest()==digest and len(raw)==8*len(self.cell.cols),
+                    'Changed CT water receipt')
+            d=np.frombuffer(raw,dtype=np.float64)
+            require(np.isfinite(d).all(),'Invalid CT water receipt')
+            state=self.cell.audit(d,z)
+            require(state.residual<1.e-4,'Invalid CT water equilibrium')
+            return state
+        receipt={}
+        state=self.solve(z,receipt=receipt)
+        raw=receipt['raw']
+        slot.update(record=(key,raw,sha256(raw).digest()),new=True)
+        return state
 
     def seeded(self,bulk,minerals,guess,window=8.):
         """Condition the free phase inventory in kg-water units.
@@ -117,16 +307,34 @@ class Reactor:
                 if value==full:
                     del pending[i]
 
-    def _seeded(self,bulk,minerals,guess):
-        """Retry a failed speciation with less information, then a trace bound.
+    def _exhausted(self,bulk,minerals,guess,exhausted):
+        """Eliminate a trial lower bound, counting every atom in that stock."""
+        moved=np.array([exhausted.get(k,0.) for k in self.cell.labels_phase])
+        free={k:v for k,v in minerals.items() if k not in exhausted}
+        result=self.solve(bulk+moved@self.stoich,free,guess[:2])
+        result.delta-=moved
+        return result
 
-        The transported activities can be a bad seed after holding a phase
-        at a bound. Re-use only pH and pe on the first cold retry. On the
-        second, test exhaustion of trace dissolution-only phases. Their
-        entire stock is moved into this trial's aqueous element vector.
-        The original inequalities, SI signs and total balance are checked
-        by endpoint and contact, including for the omitted phase.
+    def _seeded(self,bulk,minerals,guess):
+        """Try the trace bound before ill-conditioned free-phase solves.
+
+        Only a dissolution-only bound below native mass precision qualifies.
+        Use the same trial as the cold fallback and require unambiguous
+        undersaturation of *every* eliminated phase. No stock is discarded.
+        If the bound is uncertain, restore the full assemblage and original
+        guess. The outer active set still checks all SI signs and budgets.
         """
+        if getattr(self,'local',None) is not None and len(guess)>=3:
+            trace={k:v for k,(v,locked) in minerals.items() if locked and 0.<v<1.e-12}
+            if trace:
+                self.trace_trials+=1
+                try:
+                    result=self._exhausted(bulk,minerals,guess,trace)
+                    if all(result.si[self.cell.labels_phase.index(k)]<-.01 for k in trace):
+                        self.trace_resolved+=1
+                        return result
+                except ValueError:
+                    self.reset()
         try:
             return self.solve(bulk,minerals,guess)
         except ValueError:
@@ -141,13 +349,9 @@ class Reactor:
             if not exhausted:
                 raise
         self.reset()
-        moved=np.array([exhausted.get(k,0.) for k in self.cell.labels_phase])
-        free={k:v for k,v in minerals.items() if k not in exhausted}
-        result=self.solve(bulk+moved@self.stoich,free,guess[:2])
-        result.delta-=moved
-        return result
+        return self._exhausted(bulk,minerals,guess,exhausted)
 
-    def endpoint(self,z,lo,hi,initial,mode,window=8.):
+    def endpoint(self,z,lo,hi,initial,mode,window=8.,*,release_hint=None,nominate=False):
         p=self.phases
         guess=phase_guess(initial)
         available=lo+hi>0.
@@ -155,6 +359,8 @@ class Reactor:
         lower=np.zeros_like(active)
         if mode=='buffered':
             lower=(lo>0)&(lo<1.e-12)&(hi==0)
+            if release_hint is not None:
+                active &= ~release_hint
         elif mode=='retained':
             # A trace dissolution-only carrier can become supersaturated
             # after another mineral releases its constituents. Test x=0,
@@ -174,7 +380,7 @@ class Reactor:
             active[:]=False
         seen=set()
         alternatives=[]
-        for _ in range(40):
+        for _ in range(1 if release_hint is not None else 40):
             signature=active.tobytes(),lower.tobytes()
             while signature in seen and alternatives:
                 active,lower=alternatives.pop()
@@ -241,6 +447,11 @@ class Reactor:
                 if not (result.checks[-1]<.01 and (x>=-lo).all() and (x<=hi*(1+1.e-13)).all()):
                     j=int(np.argmax(np.where(available,gap,0.)))
                     raise ValueError(f'Phase {p[j]} SI {si[j]:.4g}, x {x[j]:.4g}, range [{-lo[j]:.4g},{hi[j]:.4g}]')
+                if release_hint is not None:
+                    require(_strict_release(lo,hi,self.slow,active,lower,x,si)==release_hint.tobytes(),
+                            'Uncertain parcel pivot')
+                elif nominate and len(seen)==2:
+                    result.warm_release=_strict_release(lo,hi,self.slow,active,lower,x,si)
                 return x,result
             if mode=='buffered' and over.any() and np.count_nonzero(release)>1:
                 # Keep a paired pivot in reserve. A new cap can compete
@@ -256,45 +467,95 @@ class Reactor:
                 release[worst]=not over.any()
             active=(active|over)&~release
             lower&=~unbind
+        if release_hint is not None:
+            raise ValueError('Parcel pivot changed')
         raise ValueError('AMR iteration limit')
 
     def contact(self,jobs,seconds):
         start=self.calls
-        try:
-            return self._contact(jobs,seconds,start,8.)
-        except ValueError as exc:
-            # Near exhaustion a trace species' SI can be sensitive even to
-            # sub-picomole subtraction errors. Retry just this contact, from
-            # its immutable parent, with a finer free-phase representation.
-            if not (any(msg in str(exc) for msg in ('Invalid phase transfer','Phase ','Unbalanced contact'))
-                    and any(np.max(j['stock'])>.1 for j in jobs)):
-                raise
-            self.reset()
-            return self._contact(jobs,seconds,start,.1)
+        slot=jobs[0].get('_feed_water')
+        if slot is not None:
+            slot.pop('new',None)
+        # EQUI reports a final stock. Roundoff in its difference from the
+        # initial stock can move pe during exact aqueous re-speciation and
+        # invalidate the SI of an otherwise interior redox phase. Keep the
+        # original cold attempts on any failed forecast. Only a failed
+        # cold contact gets a finer scale.
+        window=8.
+        while True:
+            before=getattr(self,'warm_trials',0)
+            try:
+                try:
+                    return self._contact(jobs,seconds,start,window)
+                except (ValueError,RuntimeError,ArithmeticError):
+                    if getattr(self,'warm_trials',0)==before:
+                        raise
+                    # A changed pivot, any site refit, or any failed native
+                    # or owner audit restarts the entire original contact.
+                    self.reset()
+                    return self._contact(jobs,seconds,start,window,cold=True)
+            except ValueError as exc:
+                message=str(exc)
+                transfer=any(msg in message for msg in
+                             ('Invalid phase transfer','Phase ','Unbalanced contact'))
+                if not transfer and not any(msg in message for msg in
+                        ('Indeterminate SI','No available carrier','PhreeqcRM::RunCells')):
+                    raise
+                # These are starting windows, never physical limits. seeded()
+                # reopens every binding stock. Recompute the complete contact
+                # (including both waters) with the original time and budgets.
+                stock=max(np.max(j['stock']) for j in jobs)
+                scales=(.1,) if transfer else ()
+                if self.local is not None:
+                    scales+=(1.e-4,1.e-6,1.e-8)
+                smaller=next((v for v in scales if v<window and v<stock),None)
+                if smaller is None:
+                    raise
+                window=smaller
+                self.reset()
 
-    def _contact(self,jobs,seconds,start,window):
+    def _contact(self,jobs,seconds,start,window,*,cold=False):
         dose=sum(j['dose'] for j in jobs)
         weights=[j['dose']/dose for j in jobs]
         def mix(it):
             return sum(a*b for a,b in zip(weights,it,strict=True))
         z=mix(j['liquid'] for j in jobs)
-        initial=self.solve(z)
+        slot=jobs[0].get('_feed_water')
+        initial=self.solve(z) if slot is None else self.feed_water(z,slot)
         # PhreeqcRM returns NumPy scalars. The shared rate laws validate
         # native numeric values, including silica and oxidant activities.
         initial.activity={k:float(a) if isinstance(a,np.floating) else a
                           for k,a in initial.activity.items()}
         limits=[]
         for j in jobs:
-            a,b=gem_amr.bounds(self,j,initial,seconds)
-            if self.local is not None and seconds>0:
-                rm_precipitation.capacities(j,self.local,b)
-            # Fast local equilibrium for accessible rutile. Titanium can
-            # leave with the fluid even if no sink is accessible here.
-            if 'Rutile' in j['allowed']:
-                if j['wet'][self.r]>0:
-                    a[self.r]=j['stock'][self.r]
-                if j['grow'][self.r] and j['wall']>0:
-                    b[self.r]=min(j['available'][j['mask'][:,self.r]]/j['vm'][self.r])
+            # Keep this phase in the common mass-action problem, but never
+            # pass it to the rate library. A dry owner cannot release stock.
+            kinetic=j
+            if self.illite is not None:
+                require(self.local is not None and self.equilibrium[self.illite] and seconds>0.,
+                        'A 24-phase contact requires an explicit equilibrium policy')
+                kinetic=dict(j,allowed=[k for k in j['allowed'] if k!=rm_precipitation.ILLITE])
+            a,b=gem_amr.bounds(self,kinetic,initial,seconds)
+            if self.illite is not None:
+                i=self.illite
+                require(not j['grow'][i] or rm_precipitation.ILLITE in j['allowed'],
+                        'Illite site lacks permission')
+                if rm_precipitation.ILLITE in j['allowed'] and j['wet'][i]>0. and j['wall']>0.:
+                    a[i]=j['stock'][i]
+            if 'Rutile' in j['allowed'] and j['wet'][self.r]>0:
+                a[self.r]=j['stock'][self.r]
+            if 'site_rule' in j:
+                require(j['site_rule']==rm_precipitation.SITE_RULE and self.local is not None
+                        and seconds>0.,'Unknown site rule')
+                b=rm_precipitation.site_limits(j,a,b,self.equilibrium)
+            else:
+                sites=replacement_sites(j,a,self.i)
+                if self.local is not None and seconds>0:
+                    rm_precipitation.capacities(sites,self.local,b)
+                    if self.illite is not None:
+                        rm_precipitation.capacities(sites,np.array([self.illite]),b)
+                if 'Rutile' in j['allowed'] and j['grow'][self.r] and j['wall']>0:
+                    b[self.r]=min(sites['available'][j['mask'][:,self.r]]/j['vm'][self.r])
             limits.append((a,b))
         lo=mix(a for a,b in limits)
         if self.local is not None:
@@ -304,22 +565,38 @@ class Reactor:
             for _,upper in limits:
                 upper[blocked]=0.
         events=0
-        for _ in range(10):
+        warm=False
+        eligible=(not cold and slot is not None and window==8. and self.local is not None)
+        # The first contact at another order must establish its own pivot.
+        # A validated feed may be identical even though dose and dt changed.
+        nominate=eligible and (slot.get('new',False) or slot.get('refresh',False))
+        previous_overfill=np.inf
+        for _ in range(64):
             hi=mix(b for a,b in limits)
             if lo[self.i]+lo[self.r]+z[self.ti]==0:hi[self.r]=0.
             if not (lo+hi).any():
                 x,final=np.zeros_like(lo),initial
             else:
-                errors=[]
-                for mode in ('buffered','retained','trace','limits','pivot','free'):
-                    try:
-                        x,final=self.endpoint(z,lo,hi,initial,mode,window)
-                        break
-                    except ValueError as e:
-                        errors.append(str(e)[:135])
-                        self.reset()
+                hint=(_release_hint(slot['record'],jobs,seconds,lo,hi,self.slow)
+                      if eligible and not events and not nominate else None)
+                if hint is not None:
+                    # Re-solve from today's water and finite mineral budgets.
+                    # The forecast only skips the speculative first pivot.
+                    self.warm_trials+=1
+                    warm=True
+                    x,final=self.endpoint(z,lo,hi,initial,'buffered',window,release_hint=hint)
                 else:
-                    raise ValueError(' / '.join(errors))
+                    errors=[]
+                    for mode in ('buffered','retained','trace','limits','pivot','free'):
+                        try:
+                            x,final=self.endpoint(z,lo,hi,initial,mode,window,
+                                                  nominate=nominate and not events and mode=='buffered')
+                            break
+                        except ValueError as e:
+                            errors.append(str(e)[:135])
+                            self.reset()
+                    else:
+                        raise ValueError(' / '.join(errors))
             width=np.where(x<0,lo,hi)
             f=np.divide(abs(x),width,out=np.zeros_like(width),where=width>0.)
             require((f<=1.+1.e-13).all(),'Growth beyond site limit')
@@ -327,7 +604,12 @@ class Reactor:
             require(np.allclose(mix(changes),x,rtol=1.e-13,atol=1.e-15),'Unequal domain stock allocation')
             hits=[gem_amr._limit(j,d,h) for j,d,(l,h) in zip(jobs,changes,limits)]
             if not any(hits):break
+            require(not warm,'Parcel pivot needs new site limits')
             events+=1
+            # Refit the original owner's limits after each active-set change.
+            # Continue beyond the old ten-event budget only on real progress.
+            if events==1 or events%10==0:
+                previous_overfill=capacity_progress(previous_overfill,jobs,changes)
         else:raise ValueError('Shared pore event did not settle')
         results=[]
         for j,v in zip(jobs,changes):
@@ -338,4 +620,11 @@ class Reactor:
             results.append((j['index'],extent,aq,final.volume*j['dose'],final.ph,final.checks))
         diff=sum(r[2][1:]+r[1]@self.stoich for r in results)-z*dose
         require((abs(diff)<dose*(1e-12+1e-11*z)).all(),'Unbalanced contact including solvent and Ti')
+        if warm:
+            self.warm_accepted+=1
+        elif nominate and not events:
+            bits=getattr(final,'warm_release',None)
+            if bits is not None:
+                base=slot['record'][:3]
+                slot['record']=(*base,bits+_release_tag(base,jobs,seconds,lo,hi,bits))
         return results,self.calls-start,events

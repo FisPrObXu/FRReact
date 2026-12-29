@@ -388,6 +388,8 @@ class FieldReader:
             shape = self.info.shape
             if shape and array.ndim == 1 and array.size == int(np.prod(shape)):
                 array = array.reshape(tuple(shape), order="F")
+            elif shape and array.ndim == 2 and array.shape[0] == int(np.prod(shape)):
+                array = array.reshape((*shape, array.shape[1]), order="F")
             return array
         if self.info.npz_views:
             view = self.info.npz_views[key]

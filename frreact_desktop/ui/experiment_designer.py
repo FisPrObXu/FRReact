@@ -292,6 +292,8 @@ class ExperimentDesignerPage(QWidget):
         self._reload_revisions()
 
     def select_project(self, project_id):
+        if not project_id and not self.project_combo.count() and not self.context.project_combo_choices():
+            return
         idx = self.project_combo.findData(project_id)
         if idx < 0:
             self._reload_projects()
@@ -633,16 +635,22 @@ class ExperimentDesignerPage(QWidget):
             self.registered.show_preparation(self.revision_combo.currentData(),self.spec)
 
     def _reload_factors(self):
+        # The tab manager reuses this page. Keep its embedded editors alive
+        # across refreshes and never dispatch itemChanged on incomplete rows.
+        with QSignalBlocker(self.factor_table):
+            self._populate_factors()
+        self.clear()
+
+    def _populate_factors(self):
         catalog = factor_catalog(self.context.database_manager.list())
         self.factor_options = {}
-        self.factor_table.setRowCount(0)
         stages = read_schedule(self.schedule)
         ct = self.spec.get("ct_source")
-        for key, factor in catalog.items():
-            if key == "database" and self.spec.get("chemistry_engine") == GEMS:
-                continue
-            if ct and key in ("rock", "inventory"):
-                continue
+        factors = [(key, factor) for key, factor in catalog.items()
+                   if not (key == "database" and self.spec.get("chemistry_engine") == GEMS)
+                   and not (ct and key in ("rock", "inventory"))]
+        self.factor_table.setRowCount(len(factors))
+        for row, (key, factor) in enumerate(factors):
             values = factor.values
             if key == "temperature":
                 values = [[str(s.get("temperature_C") or 0) for s in stages]] if stages else []
@@ -655,23 +663,26 @@ class ExperimentDesignerPage(QWidget):
             if key == "flow":
                 q = (self.spec.get("boundary") or {}).get("inlet_flow_m3_s")
                 values = [str(q)] if q else []
-            row = self.factor_table.rowCount()
-            self.factor_table.insertRow(row)
-            check = cell("", False)
+            check = self._factor_cell(row, 0)
             check.setFlags(check.flags() | Qt.ItemIsUserCheckable)
             check.setCheckState(Qt.Unchecked)
             check.setData(Qt.UserRole, key)
-            self.factor_table.setItem(row, 0, check)
-            self.factor_table.setItem(row, 1, cell(factor.label, False))
+            self._factor_cell(row, 1).setText(factor.label)
             self._put_values(row, values)
-            button = QPushButton("设置…")
-            button.clicked.connect(lambda _, i=row: self._edit_values(i))
-            self.factor_table.setCellWidget(row, 3, button)
+            if self.factor_table.cellWidget(row, 3) is None:
+                button = QPushButton("设置…")
+                button.clicked.connect(lambda _, i=row: self._edit_values(i))
+                self.factor_table.setCellWidget(row, 3, button)
+
+    def _factor_cell(self, row, column):
+        item = self.factor_table.item(row, column)
+        if item is None:
+            item = cell("", False)
+            self.factor_table.setItem(row, column, item)
+        return item
 
     def _put_values(self, row, values):
-        item = cell("", False)
-        item.setData(Qt.UserRole, values)
-        self.factor_table.setItem(row, 2, item)
+        self._factor_cell(row, 2).setData(Qt.UserRole, values)
         self._display_factor(row)
 
     def _factor_changed(self, item):

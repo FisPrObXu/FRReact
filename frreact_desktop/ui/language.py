@@ -18,6 +18,7 @@ HAN = re.compile(r"[一-龥]")
 # These strings contain variable values. Match the whole sentence to keep names,
 # paths, numbers and units out of the translation catalog.
 MESSAGES = (
+    (r"CT (\d+)  石英—伊利石观测区 · 等效原岩 (.+)", "CT {}  Observed quartz–illite zone · Equivalent protolith {}"),
     (r"阶段 (\d+)", "Stage {}"),
     (r"保留 (\d+) / 可用 (\d+)", "Selected {} of {}"),
     (r"原生包有效状态：可派发 (\d+) / 可读取 (\d+) / 共 (\d+)；当前数据源 (.+)",
@@ -49,6 +50,8 @@ MESSAGES = (
     (r"撤销并删除「(.+)」\[(.+)\]？", "Withdraw and delete “{}” [{}]?"),
     (r"已选 (\d+) 条计算", "Selected runs {}"),
     (r"运行：(.+ · PhreeqcRM HT · .+ yr · )持续供水情景( · Ti\(IV\))", "Run  {}Continuous supply{}"),
+    (r"运行：(.+ · PhreeqcRM HT · .+ yr · )限定剂量 (.+ · Ti\(IV\))", "Run  {}Prescribed doses {}"),
+    (r"(.+ · PhreeqcRM HT · .+ yr · )限定剂量 (.+ · Ti\(IV\))", "{}Prescribed doses {}"),
     (r"运行：(.*)", "Run  {}"),
     (r"(.+  ·  )([\d.eE+-]+) 天(  ·  K = \S+ m²  ·  )空间场已登记 (\d+) 项", "{}{} d{}{} spatial fields registered"),
     (r"(.+  ·  )空间场已登记 (\d+) 项", "{}{} spatial fields registered"),
@@ -166,6 +169,8 @@ class DisplayDelegate(QStyledItemDelegate):
                 ending=" · 持续供水情景 · Ti(IV)"
                 if " · PhreeqcRM HT · " in option.text and option.text.endswith(ending):
                     option.text=option.text[:-len(ending)]+tr(ending)
+                elif " · PhreeqcRM HT · " in option.text and " · 限定剂量 " in option.text:
+                    option.text=tr(option.text)
                 return
         option.text = tr(option.text)
 

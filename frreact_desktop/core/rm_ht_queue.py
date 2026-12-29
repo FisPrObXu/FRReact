@@ -27,19 +27,17 @@ def dashboard(cat):
 
 
 def head(jobs):
-    """A requested completion dependency survives failure, pause and service restart."""
+    """Keep the active owner, otherwise take the first eligible job in priority order."""
     active=next((r for r in jobs if r['status']=='RUNNING'),None)
     if active is not None:
         return active
-    first=next((r for r in jobs if r['status']=='QUEUED'),None)
-    if first is None:
-        return None
-    dependency=json.loads(first['params_json']).get('dispatch',{}).get('after_success')
-    if dependency:
-        parent=next((r for r in jobs if r['id']==dependency),None)
-        if parent is None or parent['status']!='COMPLETED':
-            return None
-    return first
+    states={r['id']:r['status'] for r in jobs}
+    for row in jobs:
+        if row['status']=='QUEUED':
+            parent=json.loads(row['params_json']).get('dispatch',{}).get('after_success')
+            if not parent or states.get(parent)=='COMPLETED':
+                return row
+    return None
 
 
 def _write_order(cat,keys,*,start=0):
@@ -76,8 +74,8 @@ def move(cat,task,offset,expected,*,source='desktop'):
         return keys
 
 
-def resume_series(cat,tasks):
-    """Atomically enqueue a series. The first job must finish before the rest can start."""
+def resume_series(cat,tasks,*,require_success=False):
+    """Order independent runs atomically. Only an explicit dependency requires success."""
     from project_results.store import _path_lock
     from geochemistry.v250.rm_ht_plan import verify
     require(len(tasks)>=2 and len(set(tasks))==len(tasks),'请选择不同的计算任务')
@@ -95,10 +93,12 @@ def resume_series(cat,tasks):
             flag=ROOT/row['identity_hash']/'pause-after-commit'
             if flag.exists():
                 release(flag,gem_queue._paused_file(flag))
+            parent=tasks[0] if i and require_success else None
             cat.execute("UPDATE runs SET status='QUEUED',updated=?,error='',"
-                        "params_json=json_set(params_json,'$.dispatch.after_success',?) WHERE id=?",
-                        (utc_now(),tasks[0] if i else None,task))
-            cat.audit('resume','run',task,dict(source='resume-series',previous=row['status'],series=tasks))
+                        "params_json=json_patch(params_json,json_object('dispatch',json_object('after_success',?))) "
+                        "WHERE id=?", (utc_now(),parent,task))
+            cat.audit('resume','run',task,dict(source='resume-series',previous=row['status'],
+                                               series=tasks,after_success=parent))
         _write_order(cat,tasks)
     wake()
 
@@ -141,7 +141,11 @@ def submit(cat,path,priority):
     require(root.resolve()==root and not target.is_symlink(),'Invalid work directory')
     label=m['specimen']+' · PhreeqcRM HT'
     db_id = p.get('continuous_ht', {}).get('source', 'PhreeqcRM HT')
-    title=label+f" · {d['schedule'][-1]['end_s']/31557600:g} yr · 持续供水情景 · Ti(IV)"
+    fluids=' / '.join(s['bath'] for s in d['schedule'])
+    scope='限定剂量 '+fluids if p.get('experiment') else '持续供水情景'
+    if p.get('experiment',{}).get('equilibrium_illite'):
+        scope+=' · 24 phases (incl. Illite-Al)'
+    title=label+f" · {d['schedule'][-1]['end_s']/31557600:g} yr · {scope} · Ti(IV)"
     project,sample,rid=d['project_id'],d['sample_id'],d['revision']
     model='mdl_rm_ht_'+sample
     if cat.get_run(task):
@@ -159,7 +163,7 @@ def submit(cat,path,priority):
         spec=dict(name=label,chemistry_engine='PhreeqcRM',transport_backend='PETSc',
                   database_id=db_id,rm_ht=p)
         cat.upsert_revision(ModelRevision(rid,f'r{number:04}',title=label,model_id=model,revision=number,
-            spec=spec,content_hash=fingerprint(spec),note='G / W / N · 有限库存 · 含钛水相'))
+            spec=spec,content_hash=fingerprint(spec),note=fluids+' · 有限库存 · 含钛水相'))
     params=dict(mpi_ranks=m['ranks'],request=dict(title=title,mpi_ranks=m['ranks'],requested_cores=m['ranks'],
         component_groups=p['flow']['resources']['component_groups']),input=dict(path=str(target),sha256=hashfile(target)),
         dispatch=dict(kind='rm-ht',route='rm-ht',task=task,key=key,priority=priority))
@@ -201,9 +205,10 @@ def wake():
         raise ValueError(result.stderr)
 
 
-def control(cat,task,action,*,source='cli'):
+def control(cat,task,action,*,source='cli',first=False):
     from project_results.store import _path_lock
     require(action in ('pause','resume'),'未知队列操作')
+    require(not first or action=='resume','Only a resumed run may move to the front')
     with _path_lock(ROOT/'control'),gem_queue._restore_on_error() as release,cat.transaction():
         # Acquire SQLite's writer slot before reading the registered request
         # or moving a pause marker. A concurrent commit can invalidate a
@@ -220,9 +225,16 @@ def control(cat,task,action,*,source='cli'):
         else:
             require(previous in ('PAUSED','QUEUED','FAILED') and not gem_queue.global_pause().exists(),
                     '当前状态不能恢复或队列处于全局暂停')
+            if first:
+                parent=cat.run_params(task).get('dispatch',{}).get('after_success')
+                require(not parent or cat.scalar('SELECT status FROM runs WHERE id=?',(parent,))=='COMPLETED',
+                        'The requested predecessor must complete first')
             if flag.exists():
                 release(flag,gem_queue._paused_file(flag))
             cat.execute("UPDATE runs SET status='QUEUED',error='',updated=? WHERE id=?",(utc_now(),task))
-        cat.audit(action,'run',task,dict(source=source,pid=os.getpid(),previous=previous))
+            if first:
+                waiting=[r['id'] for r in rows(cat) if r['status']=='QUEUED' and r['id']!=task]
+                _write_order(cat,[task,*waiting])
+        cat.audit(action,'run',task,dict(source=source,pid=os.getpid(),previous=previous,first=first))
     if action=='resume':
         wake()

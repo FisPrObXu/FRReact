@@ -30,7 +30,8 @@ def step_end_proposal(root,cp,stage,prior,limits):
     use trial times or a rejected step to seed the new policy.
     """
     from .ct_inlet import load
-    if prior.get('growth_policy')==STEP_END:
+    from .rm_throughflow import VERSION as RESIDENCE
+    if prior.get('growth_policy') in (STEP_END,RESIDENCE):
         return prior['next_s']
     cap=limits['maximum_s']
     longest=prior['duration_s']

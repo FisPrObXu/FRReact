@@ -80,6 +80,11 @@ def activity(root, run):
                 "REJECTED":"试算拒收，查看详情"}.get(event, event)
         if (root / "pause-after-commit").exists():
             note = "已请求在接受步后暂停"
+        if trial is not None and record.get("renewal_controller"):
+            from .rm_ht_progress import describe, read_trial
+            progress = read_trial(root, run, record)
+            if progress:
+                note += " · " + describe(progress)
         return record.get("bath","—"), trial, note
     except (OSError, ValueError, TypeError, KeyError):
         return "—", None, "状态文件待核对"
@@ -157,7 +162,8 @@ def current_label(catalog):
     accepted=run['accepted_s']
     clock=f"已接受 {accepted/scale:.7g} {unit}" if accepted else (
         'A0 已接受' if (root/'endpoints/A0/manifest.json').is_file() else '等待 A0')
-    suffix=f'试算至 {trial/scale:.7g} {unit}' if trial and note=='试算中' else note
+    suffix=(f'试算至 {trial/scale:.7g} {unit}'+note.removeprefix("试算中")
+            if trial and note.startswith('试算中') else note)
     return ' · '.join([name,bath,clock,suffix])
 
 

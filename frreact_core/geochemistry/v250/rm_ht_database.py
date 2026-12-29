@@ -21,7 +21,12 @@ def formula(atoms):
 
 def project(t,phases):
     a={r['key']:r for r in t['species'] if r['state']=='Aqueous' or r['key'] in phases}
-    require(len(set(phases))==len(phases)==23 and set(t['kg_mol'])==set(names),'Wrong mineral/element axes')
+    if len(phases)==24:
+        from geochemistry import continuous_ht as ht
+        require('Illite-Al' in phases and [k for k in phases if k!='Illite-Al']==ht.catalogue()[ht.PRIMARY]['minerals'],
+                'Only the full HT assemblage plus Illite-Al may use 24 phases')
+    require(len(set(phases))==len(phases) and len(phases) in (23,24)
+            and set(t['kg_mol'])==set(names),'Wrong mineral/element axes')
     base=list(names.values())+['e-']
     a['e-']=dict(atoms={},G_J_mol=OFFSET*R*t['T_K']*math.log(10.),charge=-1.,state='Aqueous')
     def vector(key):
@@ -47,7 +52,7 @@ def project(t,phases):
         lk=(energy-math.fsum(c*g))/(R*t['T_K']*math.log(10.))
         out.append(dict(key=k,label=label,solid=solid,logK=float(lk if solid else -lk),
                         eq=(lhs+' = '+rhs) if solid else (rhs+' = '+lhs),coeff=c.tolist()))
-    require(len({q['label'] for q in out})==len(out) and sum(q['solid'] for q in out)==23,'Incomplete RM reactions')
+    require(len({q['label'] for q in out})==len(out) and sum(q['solid'] for q in out)==len(phases),'Incomplete RM reactions')
     return a,base,sorted(out,key=lambda q:phases.index(q['key']) if q['solid'] else -1)
 
 def params(t,ref):
@@ -72,7 +77,12 @@ def params(t,ref):
     return float(a),float(b)
 
 def database(t,phases,ab,adjust=None):
-    a,base,rx=project(t,phases)
+    return render(t,ab,project(t,phases),adjust)
+
+
+def render(t,ab,projection,adjust=None):
+    """Render a single fixed point with its current log K corrections."""
+    _,base,rx=projection
     def gamma(key):
         if key in ('e-','H2O(aq)'):return []
         return ['  -gamma %.14g %.14g' % tuple(ab)]

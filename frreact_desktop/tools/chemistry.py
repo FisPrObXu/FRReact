@@ -11,6 +11,9 @@ from frreact_core.geochemistry.v250.gem_system import register
 
 def main():
     if sys.argv[1:2] == ["ht"]:
+        # The desktop invokes this single-point command in its own process.
+        # Loading the CT table adapter must not create an MPI communicator.
+        os.environ.update(MPI4PY_RC_INITIALIZE="0", MPI4PY_RC_FINALIZE="0")
         from .continuous_ht import main as continuous
         return continuous(sys.argv[2:])
     parser = argparse.ArgumentParser(description=__doc__)

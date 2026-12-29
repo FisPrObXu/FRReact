@@ -36,7 +36,7 @@ def validate(arrays,shape,hydraulic,*,exact):
 
 
 def save(path,faces,shape):
-    """Called after the final feedback solve at A0 or a scheduled boundary only."""
+    """Save faces from the final feedback solve, including rolling CT states."""
     hydraulic=load(path/'feedback.json')['after']
     arrays={k:faces[k] for k in FACE_FIELDS}
     internal(arrays,shape,hydraulic,exact=True)

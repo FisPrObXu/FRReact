@@ -106,7 +106,13 @@ def policy(plan):
         check_profile(spec,plan)
     require_ct_permissions(plan['model'])
     keys=set(plan['model']['phases'])
-    require(keys<=set(PHASES) and (set(spec['growth'])|set(spec['area_m2_kg']))<=keys
+    # The HT adapter handles both directions of this extra phase in the
+    # equilibrium solve. Do not invent a rate law or a specific surface area.
+    extra=keys-set(PHASES)
+    require((not extra or (extra=={'Illite-Al'} and plan['model'].get('chemistry_engine')=='PhreeqcRM'
+            and plan['model'].get('precipitation',{}).get('modes',{}).get('Illite-Al')=='fast-equilibrium'
+            and plan['model'].get('phase_permissions',{}).get('Illite-Al')=='equilibrium'))
+            and (set(spec['growth'])|set(spec['area_m2_kg']))<=keys-extra
             and ('Ilmenite' not in keys or 'Rutile' in keys)
             and not set(spec['growth']).intersection(plan['model']['dissolution_only']),
             'Incompatible kinetic phase permissions')

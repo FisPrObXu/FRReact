@@ -105,8 +105,13 @@ class DatabaseManagerPage(QWidget):
         self.open_model.clicked.connect(self._edit_model)
 
     def _open_continuous(self):
-        from .continuous_ht import ContinuousDialog
-        dialog = ContinuousDialog(next(iter(self.selected_ids()), None), self)
+        from frreact_core.geochemistry import component_ht, continuous_ht
+        from .continuous_ht import ContinuousDialog, MineralDialog
+        if ((component_ht.HOME / "index.json").is_file()
+                and not (continuous_ht.HOME / "index.json").is_file()):
+            dialog = MineralDialog(component_ht.SPEQ, parent=self)
+        else:
+            dialog = ContinuousDialog(next(iter(self.selected_ids()), None), self)
         dialog.exec()
         dialog.deleteLater()
 
@@ -160,10 +165,18 @@ class DatabaseManagerPage(QWidget):
 
     # ------------------------------------------------------------------ data
     def refresh(self) -> None:
+        from frreact_core.geochemistry import component_ht, continuous_ht
+        from .continuous_ht import tr_text
         gem=self.engine.currentText()=="GEMS3K"
         for w in (self.register_button,self.compare_button,self.compat_button,self.table,self.hot_button,
                   self.continuous_button):
             w.setVisible(not gem)
+        independent = (component_ht.HOME / "index.json").is_file()
+        continuous = (continuous_ht.HOME / "index.json").is_file()
+        self.continuous_button.setEnabled(continuous or independent)
+        self.continuous_button.setText(tr_text("Continuous HT…", "连续温压库…") if continuous
+                                       else tr_text("PyGCC components…", "PyGCC 组分检索…"))
+        self.hot_button.setEnabled((continuous_ht.HOME.parent / "high_temperature/index.json").is_file())
         self.open_model.setVisible(gem)
         self.design_chemistry.setVisible(gem)
         self.gem_table.setVisible(gem)

@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from PySide6.QtCore import QItemSelectionModel, Qt, Signal
+from PySide6.QtCore import QItemSelectionModel, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QHBoxLayout,
@@ -28,23 +28,19 @@ STATUS_ORDER = ["COMPLETED", "RUNNING", "PAUSED", "CANCELLED", "QUEUED", "DRAFT"
                 "FAILED", "REJECTED", "ARCHIVED", "SUPERSEDED"]
 
 
-def _status_item(status: str) -> QTableWidgetItem:
-    label, color, _ = STATUS_STYLE.get(status, (status, "#4a5568", "#fff"))
-    item = QTableWidgetItem(label)
-    item.setForeground(QColor(color))
-    item.setData(Qt.UserRole, status)
-    return item
-
-
 class _StudyTimeItem(QTableWidgetItem):
     def __init__(self, seconds):
+        super().__init__()
+        self.set_seconds(seconds)
+
+    def set_seconds(self, seconds):
         if seconds is None:
             text = "—"
         elif 0 < seconds < 31557600:
             text = f"{seconds/86400:g} d"
         else:
             text = f"{seconds/31557600:.2f} yr"
-        super().__init__(text)
+        self.setText(text)
         self.setData(Qt.UserRole, -1. if seconds is None else float(seconds))
 
     def __lt__(self, other):
@@ -283,7 +279,7 @@ class ResultsExplorer(QWidget):
         self.refresh()
 
     def _request_refresh(self) -> None:
-        self.refresh()
+        # The task manager broadcasts a single catalogChanged on completion.
         self.refresh_requested.emit(str(self.project_combo.currentData() or ""))
 
     def _select_project(self, project_id: str) -> None:
@@ -434,56 +430,96 @@ class ResultsExplorer(QWidget):
         elif scope=="gem-flows":
             order = ("low","short","high")
             from ..core.brothers import SAMPLES
-            sample = self.context.catalog.scalar("SELECT sample_id FROM runs WHERE id=?",(SAMPLES["55R"][1],))
-            rows = [r for r in rows if gem(r) and r["sample_id"]==sample and r["purpose"] in order]
+            # Portable installs have no registered reference specimen. Avoid
+            # matching unrelated runs that also have an empty sample ID.
+            reference = SAMPLES.get("55R")
+            sample = reference and self.context.catalog.scalar(
+                "SELECT sample_id FROM runs WHERE id=?", (reference[1],))
+            rows = [r for r in rows if sample and gem(r) and r["sample_id"]==sample and r["purpose"] in order]
             rows.sort(key=lambda r:order.index(r["purpose"]))
         elif scope=="overview":
             rows = [r for r in rows if not gem(r) or r["purpose"]=="history"]
         if self.only_favorites.isChecked():
             rows = [row for row in rows if row["favorite"]]
         self._current_rows = list(rows)
-        self.table.setSortingEnabled(False)
-        self.table.setRowCount(0)
-        for row in rows:
-            index = self.table.rowCount()
-            self.table.insertRow(index)
-            title = row["title"] or row["name"]
-            name_item = QTableWidgetItem(title)
-            name_item.setData(Qt.UserRole, row["id"])
-            name_item.setToolTip(f"{title}\n{row['purpose'] or ''}".strip())
-            if row["kind"] == "synthetic":
-                name_item.setText(f"{title}  [合成]")
-            self.table.setItem(index, 0, name_item)
-            self.table.setItem(index, 1, _status_item(str(row["status"])))
-            self.table.setItem(index, 2, QTableWidgetItem(self._project_name(row["project_id"])))
-            scenario = self._scenario_name(row["scenario_id"])
-            if gem(row):
-                scenario = {"short":"四天 · 中档","low":"四天 · 低流量","high":"四天 · 高流量",
-                            "history":"模型阶段"}.get(row["purpose"],scenario)
-            self.table.setItem(index, 3, QTableWidgetItem(scenario or "—"))
-            self.table.setItem(index, 4, QTableWidgetItem(str(row["grid"] or "—")))
-            db, evidence = ((self._database_name(row["database_id"]),row["database_sha256"] or "文件指纹待核")
-                            if row["database_id"] else _missing_database(row))
-            database_item = QTableWidgetItem(db)
-            database_item.setToolTip(evidence)
-            self.table.setItem(index, 5, database_item)
-            time_item = _StudyTimeItem(row["accepted_s"])
-            self.table.setItem(index, 6, time_item)
-            fields = QTableWidgetItem(str(row["field_set_count"]))
-            if not row["field_set_count"]:
-                fields.setToolTip(_field_note(row))
-            self.table.setItem(index, 7, fields)
-            self.table.setItem(index, 8, QTableWidgetItem("★" if row["favorite"] else ""))
-            self.table.setItem(index, self.created_column, CreatedItem(row["created"]))
-        self.table.setSortingEnabled(True)
-        selection = self.table.selectionModel()
-        for index in range(self.table.rowCount()):
-            item = self.table.item(index, 0)
-            if item.data(Qt.UserRole) in selected:
-                selection.select(self.table.indexFromItem(item),
-                                 QItemSelectionModel.Select | QItemSelectionModel.Rows)
+        with QSignalBlocker(self.table):
+            self.table.setSortingEnabled(False)
+            try:
+                self.table.clearSelection()
+                self._resize_results(len(rows))
+                # ResizeToContents delegates should measure one completed
+                # update, not every intermediate change of text, role or tip.
+                model = self.table.model()
+                with QSignalBlocker(model):
+                    for index, row in enumerate(rows):
+                        scenario = self._scenario_name(row["scenario_id"])
+                        if gem(row):
+                            scenario = {"short":"四天 · 中档","low":"四天 · 低流量","high":"四天 · 高流量",
+                                        "history":"模型阶段"}.get(row["purpose"],scenario)
+                        self._update_result(index, row, scenario)
+                if rows:
+                    model.dataChanged.emit(model.index(0, 0), model.index(len(rows) - 1, self.created_column))
+            finally:
+                self.table.setSortingEnabled(True)
+            selection = self.table.selectionModel()
+            for index in range(self.table.rowCount()):
+                item = self.table.item(index, 0)
+                if item.data(Qt.UserRole) in selected:
+                    selection.select(self.table.indexFromItem(item),
+                                     QItemSelectionModel.Select | QItemSelectionModel.Rows)
         self.summary.setText(f"显示 {len(rows)} 条")
         self.results_changed.emit(self._current_rows, include_archive)
+
+    def _resize_results(self, size: int) -> None:
+        # Clearing a populated QTableWidget can abort inside Shiboken::destroy.
+        # Keep cells across refreshes and return ownership to Python before
+        # shrinking a filtered view, so Qt only removes empty rows.
+        table = self.table
+        old = table.rowCount()
+        if size == old:
+            return
+        with QSignalBlocker(table.model()):
+            for row in range(size, old):
+                for column in range(table.columnCount()):
+                    table.takeItem(row, column)
+        table.setRowCount(size)
+        with QSignalBlocker(table.model()):
+            for row in range(old, size):
+                for column in range(table.columnCount()):
+                    if column == self.created_column:
+                        item = CreatedItem(None)
+                    elif column == 6:
+                        item = _StudyTimeItem(None)
+                    else:
+                        item = QTableWidgetItem()
+                    table.setItem(row, column, item)
+
+    def _update_result(self, index, row, scenario):
+        table = self.table
+        title = row["title"] or row["name"]
+        name = table.item(index, 0)
+        name.setText(f"{title}  [合成]" if row["kind"] == "synthetic" else title)
+        name.setData(Qt.UserRole, row["id"])
+        name.setToolTip(f"{title}\n{row['purpose'] or ''}".strip())
+        status = str(row["status"])
+        label, color, _ = STATUS_STYLE.get(status, (status, "#4a5568", "#fff"))
+        item = table.item(index, 1)
+        item.setText(label)
+        item.setForeground(QColor(color))
+        item.setData(Qt.UserRole, status)
+        table.item(index, 2).setText(self._project_name(row["project_id"]))
+        table.item(index, 3).setText(scenario or "—")
+        table.item(index, 4).setText(str(row["grid"] or "—"))
+        db, evidence = ((self._database_name(row["database_id"]), row["database_sha256"] or "文件指纹待核")
+                        if row["database_id"] else _missing_database(row))
+        table.item(index, 5).setText(db)
+        table.item(index, 5).setToolTip(evidence)
+        table.item(index, 6).set_seconds(row["accepted_s"])
+        fields = table.item(index, 7)
+        fields.setText(str(row["field_set_count"]))
+        fields.setToolTip("" if row["field_set_count"] else _field_note(row))
+        table.item(index, 8).setText("★" if row["favorite"] else "")
+        table.item(index, self.created_column).set_created(row["created"])
 
     def publish_visible_rows(self) -> None:
         """Share the same rows the result table is currently displaying."""

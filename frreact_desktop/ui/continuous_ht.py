@@ -2,12 +2,14 @@
 import json
 from pathlib import Path
 
-from PySide6.QtCore import QProcess
-from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
-    QFileDialog, QFormLayout, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget)
+from PySide6.QtCore import QProcess, Qt
+from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
+    QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QPushButton,
+    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
-from frreact_core.geochemistry import continuous_ht as ht
-from ..paths import FRREACT_HOME
+from frreact_core.geochemistry import component_ht, continuous_ht as ht
+from ..paths import FRREACT_HOME, entry_point
+from ..tools.continuous_ht import ILLITE_HT, MINERAL_SCOPE, MINERAL_SOURCES, write_minerals
 from .language import current
 
 
@@ -41,6 +43,181 @@ def spin(value, low, high, decimals=4):
     field.setValue(value)
     field.setSingleStep(.05 if high < 100 else 1)
     return field
+
+
+class MineralDialog(QDialog):
+    """Inspect one source at a time without modifying the calculation setup."""
+    columns = ("phase", "logK", "formula", "method", "status", "equation", "G_J_mol",
+               "V_m3_mol", "Cp_J_mol_K", "source", "T_C", "P_MPa")
+
+    def __init__(self, source=ht.PRIMARY, tc=300., mpa=18.6, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(tr_text("Components and minerals · read only", "组分与矿物检索 · 只读"))
+        self.resize(1040, 570)
+        layout = QVBoxLayout(self)
+        self.inputs = QWidget()
+        row = QHBoxLayout(self.inputs)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.source = QComboBox()
+        available = [name for name in MINERAL_SOURCES if name not in component_ht.SOURCES
+                     or (name == component_ht.CT and (ht.HOME / "index.json").is_file())
+                     or (component_ht.HOME / (name + ".npz")).is_file()]
+        if component_ht.SPEQ in available and not (ht.HOME / "index.json").is_file():
+            available = [name for name in available if name in component_ht.SOURCES]
+        self.source.addItems(available)
+        self.source.setCurrentText(source)
+        self.tc, self.mpa = spin(tc, -273, 1000), spin(mpa, 0, 1000, 6)
+        for text, field in [(tr_text("Source", "来源"), self.source), ("T  °C", self.tc), ("P  MPa", self.mpa)]:
+            row.addWidget(QLabel(text))
+            row.addWidget(field)
+        self.pattern = QLineEdit()
+        self.pattern.setPlaceholderText(tr_text("Name fragment or blank for all", "名称片段，留空查全部"))
+        row.addWidget(self.pattern, 1)
+        self.search = QPushButton(tr_text("Search", "检索"))
+        self.search.setDefault(True)
+        row.addWidget(self.search)
+        layout.addWidget(self.inputs)
+        self.note = QLabel()
+        self.note.setWordWrap(True)
+        layout.addWidget(self.note)
+        self.table = QTableWidget(0, len(self.columns))
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setProperty("dataColumns", list(range(len(self.columns))))
+        self.table.setAlternatingRowColors(True)
+        self.table.setHorizontalHeaderLabels([
+            tr_text("Species / phase", "组分 / 物相"), "logK", tr_text("Formula", "化学式"), tr_text("Method", "方法"),
+            tr_text("Status", "状态"), tr_text("Reaction", "反应式"), "G (J/mol)", "V (m³/mol)",
+            "Cp (J/mol/K)", tr_text("Source", "来源"), "T (°C)", "P (MPa)"])
+        for i, width in enumerate((170, 115, 155, 200, 220, 360, 140, 140, 140, 150, 85, 85)):
+            self.table.setColumnWidth(i, width)
+        layout.addWidget(self.table, 1)
+        self.status = QLabel()
+        self.status.setTextFormat(Qt.PlainText)
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(self.reject)
+        self.export = buttons.addButton(tr_text("Export CSV…", "导出 CSV…"), QDialogButtonBox.ActionRole)
+        layout.addWidget(buttons)
+        self.proc = QProcess(self)
+        self.proc.setWorkingDirectory(str(FRREACT_HOME))
+        self.proc.finished.connect(self._finish)
+        self.proc.errorOccurred.connect(self._failure)
+        self.source.currentTextChanged.connect(self._reset)
+        self.tc.valueChanged.connect(self._reset)
+        self.mpa.valueChanged.connect(self._reset)
+        self.pattern.textChanged.connect(self._reset)
+        self.search.clicked.connect(self._search)
+        self.export.clicked.connect(self._export)
+        self._reset()
+
+    def _reset(self):
+        self.rows = []
+        self.table.setRowCount(0)
+        self.export.setEnabled(False)
+        self.status.clear()
+        db = self.source.currentText()
+        exact = db in ("PyGCC", ILLITE_HT, component_ht.CT)
+        self.tc.setSingleStep(5 if exact else 1)
+        self.mpa.setSingleStep(.01)
+        if db in (ILLITE_HT, component_ht.CT):
+            nodes = ", ".join(f"{p:.2f}" for p in ht.PRESSURES)
+            band = tr_text(f"24 phases · 225–340 °C in 5 °C steps · {nodes} MPa absolute",
+                           f"24 相 · 225–340 °C，每 5 °C 一档 · 绝对压力 {nodes} MPa")
+            if db == component_ht.CT:
+                band = tr_text("105 aqueous species + ", "105 个水相组分 + ") + band
+        elif db == "PyGCC":
+            nodes = ", ".join(f"{p:.2f}" for p in ht.PRESSURES)
+            band = tr_text("SPEQ23 / SUPCRTBL / Berman / clays · 225–350 °C in 5 °C steps "
+                           f"(only clays above 340 °C) · {nodes} MPa absolute",
+                           f"SPEQ23 / SUPCRTBL / Berman / 黏土 · 225–350 °C，每 5 °C 一档，超过 340 °C 仅黏土 · "
+                           f"绝对压力 {nodes} MPa")
+        elif db in component_ht.SOURCES:
+            band = f"{db}  ·  225–340 °C  ·  17.70–18.68 MPa " + tr_text("absolute", "绝对压力")
+        else:
+            pressure = "17–20" if db == ht.PRIMARY else "17.70–18.68"
+            band = f"{db}  ·  225–340 °C  ·  {pressure} MPa " + tr_text("absolute", "绝对压力")
+        if db in component_ht.SOURCES:
+            note = tr_text(component_ht.SCOPE, "水相、气相和固相标准态诊断。SPEQ23 采用统一基准反应。"
+                           "四库全表按行标出方法、独立估算和缺项。气体未校正高压逸度。检索不改变工单。")
+        else:
+            note = tr_text(MINERAL_SCOPE, "原库温度式、PyGCC 重算及独立端元分列。"
+                           "原库温度式和黏土超过 300 °C 时标记外推。仅供诊断，切勿跨反应式混用。检索不改变工单中的矿相。")
+        self.note.setText(band + "\n" + note)
+        try:
+            if exact:
+                upper = 350 if db == "PyGCC" else 340
+                if self.tc.value() not in range(225, upper+1, 5) or self.mpa.value() not in ht.PRESSURES:
+                    raise ValueError(tr_text("Enter one of the listed temperature and pressure nodes.",
+                                             "请选择上方列出的温度和压力节点。"))
+            else:
+                if db in component_ht.SOURCES:
+                    component_ht.check_tp(self.tc.value(), self.mpa.value())
+                else:
+                    ht.check_tp(db, self.tc.value(), self.mpa.value())
+        except ValueError as exc:
+            self.status.setText(str(exc))
+            self.search.setEnabled(False)
+        else:
+            self.search.setEnabled(True)
+
+    def _search(self):
+        if not self.search.isEnabled():
+            return
+        self._reset()
+        self.inputs.setEnabled(False)
+        self.status.setText(tr_text("Reading components…", "正在检索组分…"))
+        self.proc.start(str(entry_point()),
+                        ["chemistry", "ht", "--source", self.source.currentText(),
+                         "--temperature", str(self.tc.value()), "--pressure-mpa", str(self.mpa.value()),
+                         "--minerals="+self.pattern.text().strip()])
+
+    def _failure(self, error):
+        if error == QProcess.FailedToStart:
+            self.inputs.setEnabled(True)
+            self.status.setText(self.proc.errorString())
+
+    def _finish(self, code, status):
+        self.inputs.setEnabled(True)
+        result = bytes(self.proc.readAllStandardOutput())
+        err = bytes(self.proc.readAllStandardError()).decode(errors="replace")
+        if code or status != QProcess.NormalExit:
+            self.status.setText(err[-1000:] or self.proc.errorString())
+            return
+        try:
+            rows = json.loads(result)["minerals"]
+            self.table.setRowCount(len(rows))
+            for i, row in enumerate(rows):
+                for j, key in enumerate(self.columns):
+                    value = row[key]
+                    item = QTableWidgetItem("—" if value is None else str(value))
+                    item.setToolTip(item.text())
+                    self.table.setItem(i, j, item)
+        except (ValueError, KeyError, TypeError) as exc:
+            self._reset()
+            self.status.setText(str(exc))
+            return
+        self.rows = rows
+        self.export.setEnabled(bool(rows))
+        self.status.setText(tr_text(f"{len(rows)} records. Dashes indicate unavailable properties.",
+                                    f"共 {len(rows)} 条记录。破折号表示无此项数据。"))
+
+    def _export(self):
+        if not self.rows:
+            return
+        name, _ = QFileDialog.getSaveFileName(self, tr_text("New CSV file", "新建 CSV 文件"),
+                                              self.source.currentText()+"_minerals.csv", "CSV (*.csv)")
+        if name:
+            try:
+                write_minerals(Path(name), self.rows)
+                self.status.setText(tr_text("Saved  ", "已保存  ")+name)
+            except (OSError, ValueError) as exc:
+                self.status.setText(str(exc))
+
+    def reject(self):
+        if self.proc.state() == QProcess.NotRunning:
+            super().reject()
 
 
 class ContinuousDialog(QDialog):
@@ -80,12 +257,14 @@ class ContinuousDialog(QDialog):
         buttons = QDialogButtonBox(QDialogButtonBox.Close)
         buttons.rejected.connect(self.reject)
         self.run = QPushButton("计算水相")
+        self.minerals = QPushButton()
         self.export = QPushButton("导出温度段…")
         self.prepare = QPushButton("生成地史输入…")
-        for button in (self.run, self.export, self.prepare):
+        for button in (self.run, self.minerals, self.export, self.prepare):
             buttons.addButton(button, QDialogButtonBox.ActionRole)
         layout.addWidget(buttons)
         self.run.clicked.connect(self._calculate)
+        self.minerals.clicked.connect(self._minerals)
         self.export.clicked.connect(self._export)
         self.prepare.clicked.connect(self._prepare)
         self.proc = QProcess(self)
@@ -101,6 +280,7 @@ class ContinuousDialog(QDialog):
 
     def _reset(self):
         db = self.source.currentText()
+        self.minerals.setText(tr_text("Components and minerals…", "组分与矿物检索…"))
         primary = db == ht.PRIMARY
         self.mixture.setVisible(primary)
         self.prepare.setVisible(primary)
@@ -126,14 +306,19 @@ class ContinuousDialog(QDialog):
             self.export.setEnabled(False)
 
     def _busy(self, state):
-        for w in (self.inputs, self.run, self.export, self.prepare):
+        for w in (self.inputs, self.run, self.minerals, self.export, self.prepare):
             w.setEnabled(not state)
+
+    def _minerals(self):
+        dialog = MineralDialog(self.source.currentText(), self.tc.value(), self.mpa.value(), self)
+        dialog.exec()
+        dialog.deleteLater()
 
     def _start(self, args):
         self._busy(True)
         self.history = args[0] == "native"
         self.result.setPlainText(tr_text("Calculating…", "计算中…"))
-        self.proc.start(str(FRREACT_HOME/"bin/frreact"), args)
+        self.proc.start(str(entry_point()), args)
 
     def _calculate(self, checked=False, *, export=None):
         source = self.source.currentText()

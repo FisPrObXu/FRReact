@@ -1,6 +1,6 @@
 # FRReact 独立安装与合成实验
 
-论文题名为 **FRReact: A multiscale framework for coupled fluid-rock reactive transport**。以下实验可在普通 Linux x86-64 或 Windows 的 WSL2 Ubuntu 24.04 内完成。验证 ZIP 只用 Python 标准库，不需要原始电脑。安装需要联网取得依赖或使用自己的离线软件源。请在 Linux 家目录操作，避免 Windows 挂载盘丢失执行位。保留验签后的原目录，复制一份 source 作工作区。在工作区根目录使用 Bash。
+论文题名为 **FRReact: A multiscale framework for coupled fluid-rock reactive transport**。Windows x64 直接运行 FRReact-Setup.exe 即可安装和启动。下文是 Ubuntu 24.04 下的可选源码与并行测试流程。验证 ZIP 只用 Python 标准库，不需要原始电脑。安装需要联网取得依赖或使用自己的离线软件源。请在 Linux 家目录操作，避免 Windows 挂载盘丢失执行位。保留验签后的原目录，复制一份 source 作工作区。在工作区根目录使用 Bash。
 
 ## 1 准备环境
 

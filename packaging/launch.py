@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Per-user installer for the same bin/frreact tree on Ubuntu and WSL2."""
+"""Per-user installer for the same bin/frreact tree on Ubuntu."""
 from hashlib import sha256
 from io import BytesIO
 import os
@@ -75,6 +75,19 @@ def install(payload, expected, check=False):
                            check=True)
             isolated = {k: v for k, v in os.environ.items()
                         if k != "PYTHONPATH" and not k.startswith("FRREACT_")}
+            # Publish the generated table only after a complete build. Retrying a
+            # failed dependency install must not leave a half-written database.
+            database = TARGET / "frreact_core/geochemistry/runtime_assets/databases/component_ht"
+            if not database.exists():
+                database.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(dir=database.parent) as folder:
+                    generated = Path(folder) / database.name
+                    subprocess.run([TARGET / "bin/frreact", "python", "frreact_core/tools/build_pygcc_components.py",
+                                    generated, "--speq-only"], cwd=TARGET, env=isolated, check=True)
+                    generated.rename(database)
+            subprocess.run([TARGET / "bin/frreact", "chemistry", "ht", "--source", "PyGCC_SPEQ23",
+                            "--temperature", "300", "--pressure-mpa", "18.6", "--minerals", "OH-"],
+                           cwd=TARGET, env=isolated, check=True, stdout=subprocess.DEVNULL)
             subprocess.run([TARGET / "bin/frreact", "desktop", "--version"], cwd=TARGET,
                            env=isolated, check=True)
             ready.write_text(expected)
@@ -83,9 +96,6 @@ def install(payload, expected, check=False):
 
 def main():
     args = sys.argv[1:]
-    if args and args[0] == "--wsl-package":
-        install(sys.stdin.buffer.read(), args[1], "--check" in args)
-        return
     install(ARCHIVE.read_bytes(), ARCHIVE.with_suffix(".sha256").read_text().strip(), args == ["--check"])
     if args not in (["--check"], ["--install"]):
         os.chdir(TARGET)

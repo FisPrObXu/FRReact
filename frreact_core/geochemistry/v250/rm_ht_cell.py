@@ -9,6 +9,8 @@ import numpy as np
 from .gem_system import require
 from .rm_ht_database import project, database, names, name, OFFSET
 
+TRACE_RULE='rm-master-activity/1'
+
 
 def raw(temperature,atm,z,solids,guess=(5.,-1.)):
     text=['SOLUTION_RAW 0',f' -temp {temperature:.15g}',f' -pressure {atm:.17g}',
@@ -26,10 +28,17 @@ def raw(temperature,atm,z,solids,guess=(5.,-1.)):
 
 
 class Cell:
-    def __init__(self,t,phases,keys,db,*,compact=False):
+    def __init__(self,t,phases,keys,db,*,compact=False,projection=None):
         import phreeqcrm as rm
         self.tc,self.atm=t['T_K']-273.15,t['P_Pa']/101325.
-        self.a,self.base,self.rx=project(t,phases)
+        if projection is None:
+            self.a,self.base,self.rx=project(t,phases)
+        else:
+            # A reset always gets fresh arrays, output indices and a native
+            # worker. Keep its public reaction records private to this cell.
+            a,base,rx=projection
+            self.a,self.base=dict(a),list(base)
+            self.rx=[dict(r,coeff=list(r['coeff'])) for r in rx]
         self.keys,self.phases,self.db=keys,phases,db
         self.aq=[k for k,v in self.a.items() if v['state']=='Aqueous' and k!='e-']
         rows=[self.a[k] for k in self.aq]
@@ -44,6 +53,7 @@ class Cell:
         self.target=np.array([r['logK'] for r in self.rx])
         self.coef=np.array([r['coeff'] for r in self.rx])
         self.secondary=len(self.rx)-len(phases)
+        self.solid_masters=self.coef[self.secondary:]!=0
         tc,atm=self.tc,self.atm
         a,rx=self.a,self.rx
         node=rm.PhreeqcRM(1,1)
@@ -82,8 +92,16 @@ class Cell:
         if compact:
             species=list(node.GetSpeciesNames())
             require(set(species)=={name(k) for k in self.aq},'Wrong native RM species')
-            self.mapping=np.array([species.index(name(k)) for k in self.aq])
-            self.native_columns=np.array([i for i,k in enumerate(self.cols) if not k.startswith(('m:','la:'))])
+            position={k:i for i,k in enumerate(species)}
+            self.mapping=np.array([position[name(k)] for k in self.aq])
+            # GetSpeciesConcentrations may round an extremely dilute master to
+            # zero even though PHREEQC uses its finite LA in a mineral SI.
+            # Read native master LA as well. No added atoms or activity floor.
+            direct={'la:'+k for k in self.base[:-1]}
+            aqueous={k:i for i,k in enumerate(self.aq)}
+            self.master_position=np.array([aqueous[k] for k in self.base[:-1]])
+            self.native_columns=np.array([i for i,k in enumerate(self.cols)
+                                          if not k.startswith(('m:','la:')) or k in direct])
             cols={self.cols[i]:cols[self.cols[i]] for i in self.native_columns}
         labels=['x'+str(j) for j in range(len(cols))]
         out='SELECTED_OUTPUT 1\n -reset false\n -high_precision true\nUSER_PUNCH 1\n -headings '+' '.join(labels)+'\n -start\n'
@@ -97,8 +115,9 @@ class Cell:
         check(node.SetPressure([atm]))
         self.labels=labels
         self.indices={}
+        position={k:i for i,k in enumerate(self.cols)}
         def ix(kind,labels):
-            return np.array([self.cols.index(kind+':'+k) for k in labels])
+            return np.array([position[kind+':'+k] for k in labels])
         self.mi=ix('m',self.aq)
         self.ai=ix('la',self.aq)
         self.bi=ix('la',self.base[:-1])
@@ -136,9 +155,13 @@ class Cell:
             m=node.GetSpeciesConcentrations()[self.mapping]*data[7]/data[4]
             lg=node.GetSpeciesLog10Gammas()[self.mapping]
             la=np.full_like(m,-99.99)
-            np.log10(m,out=la,where=m>0)
-            la[m>0]+=lg[m>0]
+            positive=m>0.
+            np.log10(m,out=la,where=positive)
+            np.add(la,lg,out=la,where=positive)
             la[self.water]=math.log10(data[8])
+            j=self.master_position
+            lost=(m[j]==0.) & (full[self.bi]!=-99.99)
+            la[j[lost]]=full[self.bi[lost]]
             full[self.mi],full[self.ai]=m,la
             data=full
         require(np.isfinite(data).all(),'Invalid RM output')
@@ -147,20 +170,27 @@ class Cell:
     def audit(self,d,z,solids=None):
         tc,atm,ph,pe,kg,cb,ionic,litres,aw=d[:9]
         require(abs(tc-self.tc)<1e-7 and abs(atm-self.atm)<1e-7 and min(kg,litres,aw)>0,'T/P or solvent mismatch')
-        m=d[self.mi]*kg
+        molality=d[self.mi]
+        log_activity=d[self.ai]
+        m=molality*kg
         # PHREEQC MOL for an absent species returns a 1e-99 sentinel.
         # A missing master is not a trace source in the following time step.
-        m[(d[self.ai]==-99.99)&(d[self.mi]<=1.e-98)]=0.
+        m[(log_activity==-99.99)&(molality<=1.e-98)]=0.
         elem=m@self.atom
         volume=m@self.volume
         final=d[self.ei]
-        start=np.array([(solids or {}).get(k,(0.,False))[0] for k in self.labels_phase])
-        delta=final-start
-        require(min(m)>=0 and min(final)>=0 and volume>0 and
-                all(k in (solids or {}) or x==0. for k,x in zip(self.labels_phase,final)),'RM inventory leak')
+        if solids:
+            start=np.array([solids.get(k,(0.,False))[0] for k in self.labels_phase])
+            delta=final-start
+            valid=all(k in solids or x==0. for k,x in zip(self.labels_phase,final))
+        else:
+            delta=final
+            valid=not final.any()
+        require(m.min()>=0 and final.min()>=0 and volume>0 and valid,'RM inventory leak')
         err=abs(elem-z+delta@self.stoich)
         charge=max(abs(m@self.charge),abs(cb))
-        if solids and not (err<1.e-12+1.e-11*z).all():
+        balanced=(err<1.e-12+1.e-11*z).all()
+        if solids and not balanced:
             target=z-delta@self.stoich
             if min(target)<0 or not (err<1.e-7*(1+abs(z))).all():
                 raise ValueError(f'Invalid phase transfer {self.keys[err.argmax()]} residual={max(err):.4g}, '
@@ -171,7 +201,7 @@ class Cell:
             corrected.delta=delta
             corrected.polished=True
             return corrected
-        if not (err<1.e-12+1.e-11*z).all() or charge>=1.e-12:
+        if not balanced or charge>=1.e-12:
             j=int(np.argmax(err/(1.e-12+1.e-11*z)))
             raise ValueError(f'RM {self.keys[j]} difference={err[j]:.4g}, charge={charge:.4g}, raw={cb:.4g}')
         la=np.empty(len(self.base))
@@ -180,20 +210,20 @@ class Cell:
         projected=self.coef@la
         n=self.secondary
         si=d[self.si]
-        missing=(self.coef[n:]!=0)@(la==-99.99)
+        missing=self.solid_masters@(la==-99.99)
         require(np.array_equal(si==-99.99,missing),'Indeterminate SI')
         solid_error=np.max(abs(si-projected[n:]+self.target[n:]),where=~missing,initial=0.)
         aq_error=np.max(abs(d[self.ui]-projected[:n]-self.target[:n]),where=d[self.umi]>1e-12,initial=0.)
         shift=d[self.ki]-self.target
         residual=max(solid_error,aq_error,np.max(abs(shift)))
         si[missing]=-np.inf
-        activity=10.**d[self.ai]
-        activity[m==0.]=0.
+        activity=10.**log_activity
+        activity[log_activity==-99.99]=0.
         return SimpleNamespace(ph=ph,pe=pe-OFFSET,water=m[self.water],volume=volume,elements=elem,
             ionic_strength=ionic,activity=dict(zip(self.aq,activity)),
             saturation=dict(zip(self.phases,si)),si=si,delta=delta,shift=shift,
             checks=np.array([err.max(),charge,aq_error,solid_error]),residual=residual,
-            hint=dict(zip(self.aq,d[self.ai])),raw_litre=litres)
+            hint=dict(zip(self.aq,log_activity)),raw_litre=litres)
 
 
 def calibrate(t,p,keys,ab,water):

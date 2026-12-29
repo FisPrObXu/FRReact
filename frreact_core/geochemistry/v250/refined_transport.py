@@ -1,13 +1,11 @@
 """Iterative refinement on PETSc transport row owners, including halo corrections."""
 from time import perf_counter
 import numpy as np
-from mpi4py import MPI
 from scipy.sparse import csr_matrix
 
 from .distributed_refinement import Residual,RefinedWorld,digest
 from .gem_system import require
 from . import gem_numerics as controls
-from .petsc_transport_interval import NeighborRows
 
 
 class ConservativeWorld(RefinedWorld):
@@ -67,6 +65,11 @@ def _trace_shifts(peak, powers):
 
 
 def integrate(world, option, parts, *, scale_trace=False):
+    # Importing thermodynamic tables and reviewing plans does not require
+    # MPI. Load it only when a worker begins distributed transport.
+    from mpi4py import MPI
+    from .petsc_transport_interval import NeighborRows
+
     boundaries, steps, h = option
     x, volume, addition, discharge, ptr, cols, coefficients, diagonal = parts
     comm = world.comm

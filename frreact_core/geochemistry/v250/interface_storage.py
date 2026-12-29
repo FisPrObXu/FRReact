@@ -6,7 +6,7 @@ import numpy as np
 
 from .interface_domains import SharedMobileLayout
 from .liquid_source_closure import close_reaction_source
-from .storage_redistribution import advect_mass, equilibrated_bath
+from .storage_redistribution import advect_mass, equilibrated_bath, pressure_order
 
 
 @dataclass(frozen=True)
@@ -170,6 +170,8 @@ def close(previous, updated, transported, reacted, pressure, edges, *,
         coarse = equilibrated_bath(coarse_volume, coarse_water, coarse_water[:, None], provisional, edges,
             bulk_modulus_Pa=settings['bulk_modulus_Pa'], bath_pressure_Pa=bath_pressure_Pa,
             bath_mol_kg=np.ones(1), relative_mass_tolerance=settings['relative_mass_tolerance'])
+        if not np.all(np.isfinite(coarse.pressure_Pa) & (coarse.pressure_Pa >= settings['minimum_pressure_Pa'])):
+            raise ValueError('Static A0 pressure closure left the declared saturated liquid state')
     else:
         coarse = close_reaction_source(coarse_volume, coarse_water, coarse_water[:, None], provisional, edges,
             duration_s=duration_s, bulk_modulus_Pa=settings['bulk_modulus_Pa'],
@@ -199,7 +201,7 @@ def close(previous, updated, transported, reacted, pressure, edges, *,
     if hydraulic_map is None and coarse.transport_pressure is not None:
         mobile_rank = np.empty(n, dtype=np.intp)
         # Preserve the exact reduced pressures used to compute the transfers.
-        mobile_rank[np.argsort(coarse.transport_pressure, kind='stable')] = 3 * np.arange(n)
+        mobile_rank[pressure_order(coarse.transport_pressure, coarse.transport_pressure_tail)] = 3 * np.arange(n)
         # Each film is a leaf. Place it on the donor side of its owner.
         film_rank = mobile_rank[local_cells] + np.where(film_outward > 0., 1, -1)
         ordering = np.r_[mobile_rank, film_rank]

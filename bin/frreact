@@ -9,6 +9,7 @@
 #   frreact check-model FILE   validate modeling decisions via panel+queue gates
 #   frreact native ACTION FILE run, status, pause or resume a frozen CT experiment
 #   frreact native rm-ht prepare|run|submit|start|status|pause|resume|resume-series  high-temperature PhreeqcRM CT histories
+#   frreact native rm-ht copy-step-seed|verify-steps  isolated HT time-step verification
 #   frreact native gem-status | gem-start | gem-pause ID | gem-resume ID
 #   frreact native gem-check-handoff ID... | gem-resume --handoff RECEIPT ID...
 #   frreact python [...]        research Python with the FRReact environment

@@ -1,24 +1,92 @@
 {
+  "adaptive_residence": {
+    "controls": [],
+    "hashes": {
+      "gem_production.py": "9297a3832ee390693be32b3f901bb6d301de4b70ad3023c42185e0027f3cbc93",
+      "rm_cycle_contact.py": "a3200bef1ce4b3b081f0f4a6ec89cb235d7c087e03e2278712dd321f547be7cb",
+      "rm_ht_cell.py": "27d90dc1c22d579d9b71299f48d23de515d9a7eac6cd099f303f60ed74d5f9a7",
+      "rm_ht_ct.py": "7c0492377bcd2358d4229a6c9142cb65d261f2208e66e647c469d6b322e1a261",
+      "rm_ht_database.py": "92d71a53b3d2cba39fbca569b28687d99b1e90494f575ec59edf69c3eb4e6b8c",
+      "rm_ht_plan.py": "5c245a988776d87a1bae3b749545721e9bc0f2102c6b6b3259f48ce3fb7561c1",
+      "rm_ht_reaction.py": "4cf734e75c6cd939cec0d35990ffe9a2fc27d8023226dee08965bab8ed225592",
+      "rm_throughflow.py": "6a1949d7029dc5828d9b274b770095350be72ecf51b5dd1338f76c8e77d28067"
+    },
+    "version": "rm-residence-predictor/1"
+  },
+  "bounded_clock": {
+    "hashes": {
+      "common_feedback.py": "0c34b8c56138a69436845e514880bbf259fb12c04a5de050c12ecbdefda628ab",
+      "gem_production.py": "36643e51eaf64da9994571f6cf1ff2b643aa2f18e7ea707ac2f40ac2b1ef3196",
+      "rm_ht_plan.py": "b9a38abd1ed30f6a82c09f2deb5d80bbe4b0a36a084459bdd913dddfe00b38a2",
+      "rm_throughflow.py": "4ea8412eacbd62451a7ed1ab2a4b42b9c8fcd2b26a63dc6b9282bf595640dfd9"
+    },
+    "version": "rm-bounded-clock/1"
+  },
   "closure_hashes": {
     "common_feedback.py": "3a63b6639ea0802d217b8a1801de85768dae9afcee26fc35fd282474a8d7c933",
     "ct_throats.py": "96f63347eba10ba05b0ff42c3a6233b9831d8003faee2c69fc4cb8ca8735c9eb",
     "gem_production.py": "b935b53591b1afa631daacc0c28a4a4fd19a45973af669d3095b202a754fefd0",
     "rm_ht_cell.py": "304c7a1dbe2b2115eff74c18f65b2f85efe13750871a0961e25af2fa64caaba7",
     "rm_ht_plan.py": "12259311a2c68214a6f576f587c9f4d0c3376df657ebf9c78e4654206b6cac7d",
-    "rm_ht_reaction.py": "abd42618a0785121234e80c44520a526fd7288708dcab4482f68e80b7d5ea5d8"
+    "rm_ht_reaction.py": "e11cb9df9fb35dafb69ffb0a8aa947abfe1a1dd318c89870f987a301e2bcb14d"
   },
-  "closure_requests": [
-    "546a6a60233f3a4e0f4ec47a4adbba029bf64e1329aed516f4bed861129db107",
-    "3b0ea834c5ba055c56dc3df0622db16b04938397a09e76c3def871ca237dcfc2",
-    "e6fdd7d197231cff76bc7cc6b582cbfcc7c00a6b733534cf9e3a42d10bdd787e",
-    "5e0912b55bf3996b80ced27f565984350d7624bf8c388a750523bcaf8bec2143",
-    "a5d53a9ae366c19911804f0e4caafee03991979feaaf2eeb7f6b0849675cdefd"
-  ],
+  "closure_requests": [],
+  "contact_framework": {
+    "hashes": {
+      "common_feedback.py": "9396170d2677f33e3ffdbe7cd995f57996e3bc6a2a9d25a737f8c7a3d8ce9e50",
+      "gem_production.py": "b75dbee84751298e9d77836fa8cc31f76d6e1605ea104e8760473f7b14b1a78e",
+      "rm_contact.py": "e094eb0ab018bb934812e7cb0a3c9dfc4665b18a61d6a0b7c57512a776c7c6f1",
+      "rm_cycle_contact.py": "acc5797fe5ca99443faac37fe6f0df26c904cc11cc843c2deffebfda83ad179b",
+      "rm_ht_ct.py": "3fd4692e8d7d23f18427820430c5a73f21ae2b6f4c176929ce8399b3affce0aa",
+      "rm_ht_plan.py": "9488d247005a2cbefc70e18879bc02be4899c565773403ffcead51ef283cdbf5",
+      "rm_ht_reaction.py": "ff97135c4e1411cef6a924398910970b286be7c80dcef94f7268ec1c542559b0",
+      "rm_precipitation.py": "7e1ae21130ed7590d667f42b483dc2258f326908f18e2ed3a980256efb50bda7",
+      "rm_throughflow.py": "234d4529e2aa4aa2a544a2dd00839c405311ce326dab18882f88c1cfe8c54327"
+    },
+    "site_rule": "rm-site-balance/1",
+    "version": "rm-parcel-contact/2"
+  },
+  "contact_recovery": {
+    "hashes": {
+      "rm_ht_ct.py": "494fc33519884ee87245ba69433dafa0cfdd1736095d174a187605b39bc1788a",
+      "rm_ht_plan.py": "69059c7061f8a54baf63c9e625b14e528d5ff73cad54e8bb9027d374eda23eb5",
+      "rm_ht_reaction.py": "6a7314bdbb14203819961a61463d3ec30222696ae4ae000447d17cbae2ff5542"
+    },
+    "version": "rm-contact-recovery/1"
+  },
+  "feed_speciation": {
+    "hashes": {
+      "rm_cycle_contact.py": "be5730fe1ca0c60480bd96b77c9bf3c3f28eceb8705a530c013ca0b9f52b59d7",
+      "rm_ht_ct.py": "914067dde9f643ea9635e3b117ee45e317be25ec3e7984760b5c3daea1bb1889",
+      "rm_ht_plan.py": "164820856950ec7fa8c191d675862eb81986f206c15e3ef1ce2e47669165d056",
+      "rm_ht_reaction.py": "b8c26639354bd6892d13da395215c63bbc68b1f1ad34d0869c9ea7e4bf8d7f6e",
+      "rm_throughflow.py": "f16932a207447eeee0c0106028ec379fe5a41a86599b1744cc509bb75a3b67cd"
+    },
+    "version": "rm-feed-speciation/1"
+  },
+  "illite_equilibrium": {
+    "controls": [],
+    "hashes": {
+      "gem_rates.py": "2e8439ae1d739bbbaa85c3c4b15de9d031d778adfbbe51e1548117d77193b54e",
+      "rm_ht_database.py": "ab2daf07e2ee3dcb9ca31e5ea3cc6f9db5866cdb6018c0bd06b4e98fdf3c5529",
+      "rm_ht_plan.py": "26ce879e11986df142beabb58ee529e9f197d0ddfd348f37b3a64219bfea867e",
+      "rm_ht_reaction.py": "3489a6036d30cb2886997d6d4eeb50eef5d0b68d3f738afc49eac808b57fccc6",
+      "rm_precipitation.py": "8f39ed88b716f1bdaf9ea16fe42af6d4469e1536f3c6aa2ba42a18a68e0cde01"
+    },
+    "version": "rm-illite-equilibrium/1"
+  },
   "legacy_dispatch_hashes": {
     "rm_ht_ct.py": "02d9640df8f146a13b6a91b0fb90806e90d2781e7bf99fcaaa7df8060e4f4c7f",
     "rm_ht_plan.py": "ba85f99f2e817a43a0b9d359db880c5d22966ea1074116cef6a1c6aa69134955",
     "rm_ht_reaction.py": "2726ad29a8c90ea20bd673c9ed8ae5ef60a28faaa7d2a2b4c3a1451c1ea6c2e9",
     "rm_precipitation.py": "2fafd5e2d96133ac910facb276ecc66511fcc71af5761d0af15a84365f74430a"
+  },
+  "master_activity": {
+    "hashes": {
+      "rm_ht_cell.py": "d0ae25a94cba768367c66a1032b67d101f4352c2ea90e8f7e6e0a10aad8901e0",
+      "rm_ht_plan.py": "8dbcf22961d460d08cf04bd3376e0a7365488364a77370e9842f8e1f21d326a7"
+    },
+    "version": "rm-master-activity/1"
   },
   "numerical_hashes": {
     "class_material.py": "3bd32b04729efe2f8029276c1ee6d3d4217406e06509c9e709b829760bf5f230",
@@ -40,23 +108,53 @@
     "rm_ht_reaction.py": "9d927af55b5816f06ea1b22c859e36be0004ed098bb8917e77139ff9b7879f7d",
     "runtime_checkpoint.py": "3e20d045ce8a65a28e03c75fc57227c3fe8004d6e67d9e7a9dae4dccca3593a5"
   },
+  "parcel_contact": {
+    "hashes": {
+      "common_feedback.py": "051b19e422c077d8fb0372109be7a4005520ff1c6ade55f419c779c95cc26661",
+      "rm_cycle_contact.py": "60992ee30a5817a0f6fef5dff92bfb59e990f5058feb18bbd721c416a47f49df",
+      "rm_ht_ct.py": "8333b325c43f98254ae700e87c12af609ad50a12ebc36e30b8f9bd54b1a91e37",
+      "rm_ht_plan.py": "1a376b2df2d5e4fd4e31a952ce83baadfb33f7c91638f40d38a1f90990400dd9",
+      "rm_ht_reaction.py": "3255bca2a4edcb90b4f97b24988c56dd1b229892f40fbef844eba3d1ba7ec964",
+      "rm_throughflow.py": "3836fa9824e3d5ad75b28f367cb0533bc3642f5f51c79a56ce94aa58fdd2acc7"
+    },
+    "version": "rm-parcel-contact/1"
+  },
+  "phase_resolution": {
+    "cost": "rm-residence-cost/1",
+    "hashes": {
+      "common_feedback.py": "937b5405ef68604a6fc69d26dbc49722e1be519cb657d2347afad6df4909f4e4",
+      "ct_feedback.py": "03cbb8dc4314470f80776675db4b18ec735a4a7546caf8e42918132cc4a334e5",
+      "rm_cycle_contact.py": "59b308cdb19d043dc33ac24ef44fcc6887d734f8bc8ccbf588642951aec0dcc4",
+      "rm_ht_ct.py": "a856bfd6dada240ae41b9b4768440a7c5ca7f54a11f36b1993da03a9b16daf8a",
+      "rm_ht_plan.py": "ea07d33ace4ce7eb48ae1232c9c0bbdff5343e1a3ea63f63d97ba54baaca65df",
+      "rm_ht_reaction.py": "bc62230d6acaee33b3a2c4f094f1c27dd323551ffb9670cabcb4899881932979",
+      "rm_resolution.py": "d656398a5bc28391660c277789871e8c3eaaa209de32310a06ad3b617884c525",
+      "rm_throughflow.py": "1225ce8ca4315c5631e9ad53c5034f7b39b4975b4ded7511da4a9c59f7928207"
+    },
+    "version": "ct-phase-resolution/1",
+    "warm": "rm-parcel-active-set/1"
+  },
   "renewal": {
-    "requests": [
-      "96577beade108390edc724247950c45b3879cd7906739fdfe79fef2d8ccce73b",
-      "eb35f54d0e3b435dd9c38a76978d058ecda8c618501a0b09eec71321b9670461",
-      "eeea3891a6269914500a9b5f5fabb06de6d33f3af92772a2519ab6bf706a2e75",
-      "efac67166fee856ff8bbf638b7baf5f2b75a3778763c106fc49499650cce8b1d",
-      "f387fa3e1448a00c7050fe747c52ee206930fbd8c782a3acd5b9af1cff1c0e53"
-    ],
+    "requests": [],
     "version": "rm-step-end/1"
   },
-  "requests": [
-    "96577beade108390edc724247950c45b3879cd7906739fdfe79fef2d8ccce73b",
-    "eb35f54d0e3b435dd9c38a76978d058ecda8c618501a0b09eec71321b9670461",
-    "eeea3891a6269914500a9b5f5fabb06de6d33f3af92772a2519ab6bf706a2e75",
-    "efac67166fee856ff8bbf638b7baf5f2b75a3778763c106fc49499650cce8b1d",
-    "f387fa3e1448a00c7050fe747c52ee206930fbd8c782a3acd5b9af1cff1c0e53"
-  ],
+  "requests": [],
+  "residence_hashes": {
+    "class_material.py": "1cbfb9c0ed63e50d56c6034997fe0cfb5eb3c541f825fab300de7d2b9ff909ff",
+    "common_feedback.py": "28e7400a6f316a6cf1f176fbb7ee73f4b9c70bc00ffb0df1c5667b12ead7cb07",
+    "gem_production.py": "4500323581a432f012d359b93614e0cc71d0f76fb4edd45816f0540de1a533b6",
+    "rm_cycle.py": "a4a77f461cd18a5242dc93732ee47244bcad5aa756349c885af282364530152e",
+    "rm_cycle_contact.py": "60dfe432e6a065c599097ccfbc51d481bf83f6638249a265a8e0ca7d300f5eef",
+    "rm_ht_plan.py": "48f28f6ae2875c08657ed2473e74330591be19b1fbe6ee46d7758e4a889be9b2",
+    "rm_throughflow.py": "953ea2d21f22d1a1e5c94ecac0b1bb794f4b45a5715e770a7ba2eabb4e744d16"
+  },
+  "rolling_faces": {
+    "hashes": {
+      "gem_production.py": "914f56a021c30f5d614dead0bc529107217d4f68190223d9f12f9583b6e9f7b4",
+      "rm_ht_plan.py": "7414882a68ca5090e5507e4b8ef3b90beec605458f641db951cb0c53f08358df"
+    },
+    "requests": []
+  },
   "source_hashes": {
     "common_feedback.py": "34e46f94c3e2f4522c1652f5702e154e71f8ab62c6aea101ac75a5fb580ae662",
     "gem_amr.py": "e4059e4775086e33fd14342b74f4969335bd126694411e40d1e87f7669ef8cad",
@@ -70,5 +168,17 @@
     "rm_ht_reaction.py": "5c195116b52ce22054e761e5e61d89daafb817f114a1e4625c7d083ea3afd2b8",
     "runtime_checkpoint.py": "3e20d045ce8a65a28e03c75fc57227c3fe8004d6e67d9e7a9dae4dccca3593a5"
   },
-  "version": "class-volume-closure/1 + rm-cutback/3 + rm-seed/1 + observations/1 + rm-bound-exchange/1 + rm-interior-si/1 + rm-exhaustion/2 + rm-renewal/1 + rm-renewal-control/2 + rm-step-end/1 + ct-body-overflow/1 + rm-inventory-window/1"
+  "step_clock": {
+    "hashes": {
+      "common_feedback.py": "5c7b41f1a54ad42c31ffebd12c3753c89c6bbdc1f7aa66659f96084424f26259",
+      "gem_production.py": "73dc372c79905fc1bc47976ca2fca7db9e8848937a42af4bcc7870cf35231621",
+      "rm_contact.py": "187e7c0d160a058e2ecafe99fe0fc0776c1bcd670aaf25afe70fd68bd71679e6",
+      "rm_cycle_contact.py": "80cd7946dd028800076055d6c28c505b76a3fd49e0d89461983b1d0d29f73d8d",
+      "rm_ht_plan.py": "8e3b9cf2a2a8502b1f4ca86e17c41a21ee0b9430427bedf16b53b0830c764003",
+      "rm_throughflow.py": "d201f24a6e3c404a4143ca06695f53777cb74213956234503db6f28667d2332d",
+      "step_clock.py": "361dae46ecce44835283135b4a1156a8b0468dc976e639c44f242138036d872c"
+    },
+    "version": "ct-step-clock/1"
+  },
+  "version": "class-volume-closure/1 + rm-cutback/3 + rm-seed/1 + observations/1 + rm-bound-exchange/1 + rm-interior-si/1 + rm-exhaustion/2 + rm-renewal/1 + rm-renewal-control/2 + rm-step-end/1 + ct-body-overflow/1 + rm-inventory-window/1 + rm-inventory-window/2"
 }

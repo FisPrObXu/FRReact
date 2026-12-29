@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, Qt, QTimer
-from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtCore import QSettings, QThread, QThreadPool, Qt, QTimer
+from PySide6.QtGui import QAction, QKeySequence, QWindow
 from PySide6.QtWidgets import (
     QApplication, QDialog, QDockWidget, QFileDialog, QInputDialog, QLabel,
     QMainWindow, QMessageBox, QTabWidget, QWidget,
@@ -58,11 +59,14 @@ class MainWindow(QMainWindow):
         self.context = context
         self.model_windows = ModelWindowManager(context, self)
         context.model_windows = self.model_windows
-        self.settings = QSettings("FRReact", "Desktop")
+        # Per-install preferences keep portable Windows runs out of the registry.
+        self.settings = (QSettings(str(paths.VAR_DIR / "desktop.ini"), QSettings.IniFormat)
+                         if sys.platform == "win32" else QSettings("FRReact", "Desktop"))
         from .language import install
         self.language = install(QApplication.instance(), self.settings)
         self._pages: dict[str, QWidget] = {}
         self._refreshing_results = False
+        self._closing = False
         from ..core.version import APP_VERSION
         self.setWindowTitle(f"FRReact Desktop {APP_VERSION} · 科研工作台")
         available=self.screen().availableGeometry()
@@ -89,6 +93,8 @@ class MainWindow(QMainWindow):
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._refresh_status)
         self._timer.start(3000)
+        self._retry_close = QTimer(self, interval=100, singleShot=True)
+        self._retry_close.timeout.connect(self.close)
         self._refresh_status()
         if self.language.code == "en":
             self.language.refresh(self)
@@ -103,10 +109,13 @@ class MainWindow(QMainWindow):
 
     def showEvent(self,event):
         super().showEvent(event)
-        if not getattr(self,'_screen_hook',False) and self.windowHandle():
-            self.windowHandle().screenChanged.connect(self._fit_screen)
-            self._screen_hook=True
-            QTimer.singleShot(0,self._fit_screen)
+        # Windows may still be creating the native surface during showEvent.
+        # Keep the wrapper alive between the type check and signal connection.
+        handle = self.windowHandle()
+        if isinstance(handle, QWindow) and handle is not getattr(self, "_screen_hook", None):
+            handle.screenChanged.connect(self._fit_screen)
+            self._screen_hook = handle
+        QTimer.singleShot(0, self, self._fit_screen)
 
     # ------------------------------------------------------------------ docks
     def _build_docks(self) -> None:
@@ -617,7 +626,7 @@ class MainWindow(QMainWindow):
     def refresh_registered_results(self, project_id: str = "") -> None:
         from ..core.discovery import DiscoveryService
 
-        if self._refreshing_results:
+        if self._closing or self._refreshing_results:
             return
         self._refreshing_results = True
 
@@ -631,7 +640,6 @@ class MainWindow(QMainWindow):
 
         def done(report):
             self._refreshing_results = False
-            self.context.changed()
             self.context.notify("；".join(report.errors) if report.errors else "已读回最新完成发布的结果")
 
         def failed(message):
@@ -643,6 +651,8 @@ class MainWindow(QMainWindow):
     def scan_stores(self, include_external: bool = False) -> None:
         from ..core.discovery import DiscoveryService
 
+        if self._closing:
+            return
         if include_external:
             answer = QMessageBox.question(
                 self, "扫描外部科研存储",
@@ -680,8 +690,6 @@ class MainWindow(QMainWindow):
         def done(report):
             self.context.last_scan_summary = report.as_text()
             self.context.notify(report.as_text())
-            self.context.changed()
-            self.explorer.reload()
 
         self.tasks.run("扫描科研存储" + ("（含外部）" if include_external else ""),
                        work, on_result=done,
@@ -1122,11 +1130,31 @@ class MainWindow(QMainWindow):
             f"目录 schema {CATALOG_SCHEMA_VERSION} · 项目格式 {PROJECT_FORMAT_VERSION}")
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
-        if not self.model_windows.close_session():
+        if not self._closing:
+            if not self.model_windows.close_session():
+                event.ignore()
+                return
+            self._closing = True
+            self._timer.stop()
+            self.tasks.request_shutdown()
+        # A slow CT import or native call can outlive a cancellation request.
+        # Keep dispatching events until all local workers can be destroyed.
+        if any(t.isRunning() for t in self.findChildren(QThread)) or QThreadPool.globalInstance().activeThreadCount():
             event.ignore()
+            self.setEnabled(False)
+            from .language import tr
+            self.statusBar().showMessage(tr("正在等待后台任务结束，随后将自动关闭。"))
+            self._retry_close.start()
             return
+        self._retry_close.stop()
         if self.expand_workspace.isChecked():
             self.expand_workspace.trigger()
         self.save_layout()
-        self.tasks.shutdown()
         super().closeEvent(event)
+
+    def finish_workers(self) -> None:
+        """Qt can leave the event loop without calling closeEvent."""
+        self.tasks.request_shutdown()
+        for thread in self.findChildren(QThread):
+            thread.wait()
+        QThreadPool.globalInstance().waitForDone()

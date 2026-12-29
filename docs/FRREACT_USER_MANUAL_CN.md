@@ -2,7 +2,9 @@
 
 ## 开始使用与界面总览
 
-启动 bin/frreact desktop。左侧项目树按项目、模型版本和运行组织，打开帮助菜单浏览手册。首次使用请先读安装目录 TUTORIAL_CN.md。
+Windows 双击 FRReact-Setup.exe，确认并等待安装。之后在开始菜单打开 FRReact。Ubuntu 24.04 安装 deb 后，普通用户运行 `frreact --install`，再运行 `frreact desktop`。左侧项目树按项目、模型版本和运行组织，打开帮助菜单浏览手册。首次使用可先运行 `frreact verify` 核对合成算例。
+
+在数据库管理器的 PhreeqcRM 页打开 PyGCC 组分检索（已登记其他温压库时，从连续温压页进入），选择 `PyGCC_SPEQ23`。输入 225–340 °C、17.70–18.68 MPa 绝对压力。可按名称查找或导出 CSV。空值表示该温压下无可核验结果。反应式、标准态和来源须一并核对，诊断表不自动替换计算数据库。
 
 ## 统一流程与状态口径
 

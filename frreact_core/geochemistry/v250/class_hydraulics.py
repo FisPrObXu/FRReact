@@ -13,8 +13,29 @@ from scipy.sparse.linalg import LinearOperator, cg, splu, spsolve
 
 from . import directed_faces
 from .petsc_coupling import linear_world
+from .storage_redistribution import hydraulic_labels
 
 NESTED_PRESSURE = 'nested-cg-2x'
+PRESSURE_TOPOLOGY = 'darcy-sealed-components/1'
+
+
+def pressure_domains(n, edges, conductance, ports, exterior):
+    """Identify hydraulic components using only strictly open contacts.
+
+    A fixed head is an anchor only when its port has positive conductance.
+    Explicit zeros in the sparse face stencil must not connect components.
+    """
+    left,right = map(np.concatenate, zip(*edges,strict=True))
+    count,group = hydraulic_labels(n,left,right,np.concatenate(conductance))
+    access = np.zeros((2,count),dtype=bool)
+    for side,(end,g) in enumerate(zip(ports,exterior,strict=True)):
+        if not np.all(np.isfinite(g) & (g>=0.)):
+            raise ValueError('Invalid exterior hydraulic conductance')
+        access[side,group[end[g>0.]]] = True
+    if not (access[0] & access[1]).any():
+        raise ValueError('No directed path through the CT sample: no boundary-spanning hydraulic path')
+    sealed = ~access.any(axis=0)
+    return group,sealed[group]
 
 
 def _nested_preconditioner(matrix, diagonal, shape):
@@ -156,6 +177,7 @@ class ClassFlow:
         correction = np.zeros(water.size)
         backend = 'frozen native CT face field' if fixed else 'native reference at unchanged permeability'
         linear = None
+        isolation = None
         if not fixed and (face_conductance is not None or np.any((current!=self.material.k0) & (self.material.volume>0))):
             g, gb = self.conductance(current)
             if face_conductance is not None:
@@ -165,6 +187,17 @@ class ClassFlow:
                     raise ValueError('Face conductance does not cover the registered finite nonnegative faces')
                 g = replacement
             n = water.size
+            group,sealed = pressure_domains(n,self.edges,g,self.ends,gb)
+            if sealed.any():
+                # The source-free steady Darcy solution on a sealed component
+                # is constant head, hence no transport in either direction.
+                # Keep the actual internal contacts intact for transient storage.
+                # Use new arrays: storage_edges and the next step reuse the inputs.
+                ids = np.flatnonzero(sealed)
+                isolation = dict(version=PRESSURE_TOPOLOGY,cells=int(ids.size),
+                                 components=int(np.unique(group[ids]).size),
+                                 first_cells=ids[:16].tolist(),steady_flux_m3_s=0.)
+                g = [np.where(sealed[a],0.,c) for (a,_),c in zip(self.edges,g,strict=True)]
             diag = np.zeros(n)
             rhs = np.zeros(n)
             rates = []
@@ -187,8 +220,12 @@ class ClassFlow:
             for end,g_new,g_ref,out in zip(self.ends,gb,self.ref_boundary,self.ports,strict=True):
                 diag[end] += g_new
                 rhs[end] -= out*self._ratio(g_new,g_ref)
-            if np.any(diag<=0):
-                raise ValueError('零导流格缺少独立水域压力条件')
+            if isolation:
+                # Keep distributed row ownership and the nested grid unchanged.
+                # These decoupled, zero-RHS rows impose no physical conductance.
+                diag[sealed] = np.median(diag[~sealed])
+            if np.any(~np.isfinite(diag) | (diag<=0)):
+                raise ValueError('Invalid anchored Darcy pressure diagonal')
             idx = np.arange(n)
             matrix = sparse.csr_matrix((np.concatenate([diag,*offdiag]),
                      (np.concatenate([idx,*rows]), np.concatenate([idx,*cols]))),shape=(n,n))
@@ -217,6 +254,14 @@ class ClassFlow:
             digest.update(np.ascontiguousarray(face,dtype='<f8').tobytes())
         arrays = dict(zip(directed_faces.FACE_FIELDS,field[0],strict=True))
         arrays.update(directed_faces.separate_fields(field),coarse_pressure_Pa=self.base_pressure+correction.reshape(self.shape))
+        if isolation:
+            # Visualization gauge only. The conserved solvent EOS, not the
+            # steady correction field, supplies absolute pressure to storage.
+            labels = group[ids]
+            weight = water.ravel()[ids]
+            total = np.bincount(labels,weights=weight)
+            head = np.bincount(labels,weights=weight*self.base_pressure.ravel()[ids])
+            arrays['coarse_pressure_Pa'].flat[ids] = head[labels]/total[labels]
         info = dict(flow_run=self.flow_id,source_kind=backend,face_array_sha256=digest.hexdigest(),
                     inflow_m3_s=qin,outflow_m3_s=qout,interior_abs_divergence_m3_s=error,
                     effective_K_m2=qin*self.mu*(self.d[self.drive]*self.shape[self.drive])/
@@ -224,6 +269,8 @@ class ClassFlow:
                     hydraulic_wall_s=perf_counter()-start)
         if linear is not None:
             info['pressure_linear']=linear
+        if isolation:
+            info['sealed_hydraulics']=isolation
         return graph,qin,qout,info,arrays,field
 
     def _iterative_pressure(self, matrix, rhs, diagonal):

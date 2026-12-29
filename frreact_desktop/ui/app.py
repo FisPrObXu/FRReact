@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import faulthandler
 import json
 import logging
 import os
@@ -9,7 +10,7 @@ import sys
 import time
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, QtMsgType, qInstallMessageHandler
 from PySide6.QtGui import QColor, QFont, QIcon, QPalette
 from PySide6.QtWidgets import QApplication
 
@@ -51,11 +52,34 @@ def configure_application(app: QApplication) -> None:
 
 def setup_logging() -> None:
     paths.ensure_dirs()
+    desktop_log = logging.FileHandler(paths.LOG_DIR / "desktop.log", encoding="utf-8")
     logging.basicConfig(
         level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-        handlers=[logging.FileHandler(paths.LOG_DIR / "desktop.log", encoding="utf-8")],
+        format="%(asctime)s pid=%(process)d %(levelname)s %(name)s: %(message)s",
+        handlers=[desktop_log],
+        force=True,
     )
+    # Menu shortcuts and pythonw do not necessarily have a console. Keep the
+    # descriptor open through interpreter teardown, including native failures.
+    faulthandler.enable(file=desktop_log.stream, all_threads=True)
+    previous_hook = sys.excepthook
+
+    def exception_hook(exc_type, value, tb):
+        logging.error("Unhandled desktop exception", exc_info=(exc_type, value, tb))
+        if sys.stderr is not None:
+            previous_hook(exc_type, value, tb)
+
+    def qt_message(kind, context, message):
+        if kind in (QtMsgType.QtCriticalMsg, QtMsgType.QtFatalMsg, QtMsgType.QtWarningMsg):
+            logging.warning("Qt %s: %s", kind.name, message)
+        if previous_handler:
+            previous_handler(kind, context, message)
+        elif sys.stderr is not None:
+            print(message, file=sys.stderr)
+
+    sys.excepthook = exception_hook
+    previous_handler = qInstallMessageHandler(qt_message)
+    logging.info("desktop start %s", APP_VERSION)
 
 
 def _capture(window, path: Path) -> None:
@@ -472,6 +496,7 @@ def main(argv: list[str] | None = None) -> int:
                         scan_external=args.scan_external)
     # Destroy the parent tree while Qt still processes DeferredDelete. Leaving
     # individual button wrappers to PySide's interpreter shutdown is unordered.
+    app.aboutToQuit.connect(window.finish_workers)
     app.aboutToQuit.connect(window.deleteLater)
     window.show()
     if os.environ.get("FRREACT_REMOTE_VIEW") == "1":
@@ -494,5 +519,6 @@ def main(argv: list[str] | None = None) -> int:
         QTimer.singleShot(int(args.quit_after * 1000), app.quit)
     started = time.time()
     code = app.exec()
+    catalog.close()
     logging.info("desktop exit code=%s after %.1fs", code, time.time() - started)
     return code

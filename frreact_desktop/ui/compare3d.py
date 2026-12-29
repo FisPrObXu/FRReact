@@ -1,4 +1,4 @@
-"""Side-by-side 3D comparison with independent or synchronised cameras."""
+"""Side-by-side 3D comparison with independent camera and variable links."""
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QSignalBlocker
@@ -29,13 +29,22 @@ class Compare3DPage(QWidget):
         header.addStretch(1)
         self.sync_check = QCheckBox("同步视角")
         self.sync_check.setChecked(True)
+        self.sync_variable_check = QCheckBox("同步变量")
+        self.sync_variable_check.setChecked(True)
+        self.sync_variable_check.setToolTip("勾选时以左侧为准，之后任一侧更改变量或分量都会同步。")
+        self.sync_notice = QLabel()
+        self.sync_notice.setStyleSheet("color:#ae5900")
+        self.sync_notice.setWordWrap(True)
+        self.sync_notice.hide()
         self.reset_button = QPushButton("重置两侧视角")
         refresh = QPushButton("刷新场列表")
         refresh.clicked.connect(self.refresh)
         header.addWidget(refresh)
         header.addWidget(self.sync_check)
+        header.addWidget(self.sync_variable_check)
         header.addWidget(self.reset_button)
         layout.addLayout(header)
+        layout.addWidget(self.sync_notice)
 
         splitter = QSplitter(Qt.Horizontal)
         self.left = View3DPage(self.context, self, comparison=True)
@@ -51,6 +60,9 @@ class Compare3DPage(QWidget):
         self.sync_check.toggled.connect(lambda: self._sync_from(self.left, self.right))
         self.left.cameraMoved.connect(lambda: self._sync_from(self.left, self.right))
         self.right.cameraMoved.connect(lambda: self._sync_from(self.right, self.left))
+        self.sync_variable_check.toggled.connect(lambda: self._sync_variable(self.left))
+        self.left.variableChanged.connect(lambda: self._sync_variable(self.left))
+        self.right.variableChanged.connect(lambda: self._sync_variable(self.right))
 
     def _wrap(self, page: View3DPage, label: str) -> QWidget:
         container = QWidget()
@@ -90,6 +102,19 @@ class Compare3DPage(QWidget):
         for combo in (page.run_combo, page.field_combo, page.variable_combo):
             combo.setToolTip(combo.currentText())
         self._sync_from(self._other(page), page)
+        self._sync_variable(self._other(page))
+
+    def _sync_variable(self, source):
+        # match_variable blocks both selectors and renders once. It never
+        # changes the run, stage, camera, or variable on a failed match.
+        target = self._other(source)
+        self.sync_notice.hide()
+        if (not self.sync_variable_check.isChecked() or
+                source._image_data is None or target._image_data is None):
+            return
+        if not target.match_variable(source):
+            self.sync_notice.setText("未同步变量。另一侧缺少相同变量、单位或分量，保留原选择。")
+            self.sync_notice.show()
 
     def _choose_run(self, page):
         run = str(page.run_combo.currentData() or "")
@@ -130,6 +155,7 @@ class Compare3DPage(QWidget):
             for widget in (combo, side.field_combo, side.variable_combo):
                 widget.setToolTip(widget.currentText())
         self._sync_from(self.left, self.right)
+        self._sync_variable(self.left)
 
     def _sync_from(self, source: View3DPage, target: View3DPage) -> None:
         if (not self.sync_check.isChecked() or self._syncing

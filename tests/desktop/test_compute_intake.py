@@ -112,6 +112,22 @@ class Manager(unittest.TestCase):
         col=table.horizontalHeader().logicalIndex(2)
         self.assertEqual(table.item(0,col).text(),"2026-12-23 02:03:04")
 
+    def test_flows_filter_without_registered_sample(self):
+        from frreact_desktop.ui.results_explorer import ResultsExplorer
+        self.catalog.execute("UPDATE runs SET solver=?, purpose='low', sample_id=NULL",
+                             ("PETSc + MPI + GEMS3K",))
+        page = ResultsExplorer(self.context)
+        self.addCleanup(page.deleteLater)
+        with patch("frreact_desktop.core.brothers.SAMPLES", {}):
+            page.scope.setCurrentIndex(page.scope.findData("all"))
+            self.assertEqual(page.table.rowCount(), 3)
+            page.scope.setCurrentIndex(page.scope.findData("gem-flows"))
+            page.refresh()
+            self.assertEqual(page.table.rowCount(), 0)
+            self.assertEqual(page._current_rows, [])
+            page.scope.setCurrentIndex(page.scope.findData("all"))
+            self.assertEqual(page.table.rowCount(), 3)
+
     def test_reorder_waiting_by_id_when_sorted_and_preserve_running(self):
         from PySide6.QtCore import Qt
         from frreact_desktop.core import rm_ht_queue as queue
@@ -154,12 +170,12 @@ class Manager(unittest.TestCase):
              patch('geochemistry.v250.rm_ht_plan.verify') as verify:
             verify.side_effect=[True, ValueError('bad input')]
             with self.assertRaises(ValueError):
-                queue.resume_series(self.catalog,list('bac'))
+                queue.resume_series(self.catalog,list('bac'),require_success=True)
             self.assertTrue(all(r['status']=='PAUSED' for r in queue.rows(self.catalog)))
             self.assertTrue(all((self.root/key/'pause-after-commit').exists() for key in 'abc'))
             wake.assert_not_called()
             verify.side_effect=None
-            queue.resume_series(self.catalog,list('bac'))
+            queue.resume_series(self.catalog,list('bac'),require_success=True)
             wake.assert_called_once()
             self.assertEqual(queue.head(queue.rows(self.catalog))['id'],'b')
             with self.assertRaises(ValueError):

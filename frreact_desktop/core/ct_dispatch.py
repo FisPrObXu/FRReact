@@ -5,11 +5,12 @@ from pathlib import Path
 import subprocess
 
 from . import geo_request as geo
+from ..paths import entry_point
 from ..tools.ct_execution import folder
 
 
 def command(action, path):
-    return [str(geo.RUNTIME_HOME/"bin/frreact"), "native", action, str(path)]
+    return [str(entry_point(geo.RUNTIME_HOME)), "native", action, str(path)]
 
 
 def check(dispatch, request):

@@ -9,7 +9,7 @@ move the old catalog aside and rescan the read-only research stores.
 """
 from __future__ import annotations
 
-APP_VERSION = "0.3.28"
+APP_VERSION = "1.0"
 CATALOG_SCHEMA_VERSION = 1
 PROJECT_FORMAT_VERSION = 1
 

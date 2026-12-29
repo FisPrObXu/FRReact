@@ -19,15 +19,20 @@ def add_created_column(table, position):
 
 class CreatedItem(QTableWidgetItem):
     def __init__(self, created):
+        super().__init__()
+        self.set_created(created)
+
+    def set_created(self, created):
         raw = str(created or "").strip()
         try:
             local = datetime.fromisoformat(raw).astimezone()
             stamp = local.timestamp()
         except (ValueError, OverflowError, OSError):
-            super().__init__("—")
+            self.setText("—")
+            self.setData(Qt.UserRole, None)
             self.setToolTip(raw)
             return
-        super().__init__(local.strftime("%Y-%m-%d %H:%M:%S"))
+        self.setText(local.strftime("%Y-%m-%d %H:%M:%S"))
         self.setData(Qt.UserRole, stamp)
         self.setToolTip(local.isoformat(sep=" ", timespec="seconds"))
 
